@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PL/SQL AST Graph</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0e14; color: #cdd6f4;
+               font-family: "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+  #graph { width: 100vw; height: 100vh; }
+  #panel { position: absolute; top: 12px; left: 12px; z-index: 10;
+           background: rgba(17, 21, 32, .88); border: 1px solid #2a3040;
+           border-radius: 10px; padding: 12px 14px; width: 280px; }
+  #panel h1 { font-size: 14px; margin: 0 0 8px; font-weight: 600; color: #89b4fa; }
+  #panel .meta { font-size: 11px; color: #7f849c; margin-bottom: 8px; }
+  #search { width: 100%; box-sizing: border-box; background: #181c28;
+            border: 1px solid #2a3040; border-radius: 6px; color: #cdd6f4;
+            padding: 6px 8px; font-size: 12px; outline: none; }
+  #search:focus { border-color: #89b4fa; }
+  label.opt { display: block; font-size: 12px; margin-top: 8px; cursor: pointer; }
+  #details { position: absolute; top: 12px; right: 12px; z-index: 10;
+             background: rgba(17, 21, 32, .88); border: 1px solid #2a3040;
+             border-radius: 10px; padding: 12px 14px; width: 300px;
+             max-height: 80vh; overflow-y: auto; display: none; font-size: 12px; }
+  #details h2 { font-size: 13px; margin: 0 0 4px; color: #a6e3a1; word-break: break-all; }
+  #details .kind { color: #f9e2af; font-size: 11px; }
+  #details .file { color: #7f849c; font-size: 11px; word-break: break-all; margin: 4px 0 8px; }
+  #details ul { margin: 4px 0 10px; padding-left: 16px; max-height: 180px; overflow-y: auto; }
+  #details li { color: #94b0e8; cursor: pointer; line-height: 1.5; word-break: break-all; }
+  #details li:hover { color: #cdd6f4; }
+  #details .close { float: right; cursor: pointer; color: #7f849c; }
+  #hits { font-size: 11px; color: #7f849c; margin-top: 4px; }
+</style>
+</head>
+<body>
+<div id="graph"></div>
+<div id="panel">
+  <h1 id="title">PL/SQL graph</h1>
+  <div class="meta" id="meta"></div>
+  <input id="search" type="text" placeholder="search nodes...">
+  <div id="hits"></div>
+  <label class="opt"><input type="checkbox" id="hideIsolated"> hide unconnected nodes</label>
+  <label class="opt"><input type="checkbox" id="hideTests"> hide tests (ut_*, testcases)</label>
+  <label class="opt"><input type="checkbox" id="particles" checked> animate call direction</label>
+  <label class="opt"><input type="checkbox" id="perfMode"> performance mode (weak GPU)</label>
+</div>
+<div id="details">
+  <span class="close" onclick="this.parentElement.style.display='none'">&#10005;</span>
+  <h2 id="dName"></h2>
+  <div class="kind" id="dKind"></div>
+  <div class="file" id="dFile"></div>
+  <div><b>calls (out)</b><ul id="dOut"></ul></div>
+  <div><b>called by (in)</b><ul id="dIn"></ul></div>
+</div>
+<script src="https://unpkg.com/3d-force-graph@1.73.4/dist/3d-force-graph.min.js"></script>
+<script>
+"use strict";
+const DATA = /*__GRAPH_DATA__*/null;
+const META = /*__META__*/null;
+
+const PALETTE = ["#89b4fa","#a6e3a1","#f9e2af","#f38ba8","#cba6f7","#94e2d5",
+                 "#fab387","#74c7ec","#eba0ac","#b4befe","#a6adc8","#f5c2e7"];
+const groupColor = {};
+let paletteIdx = 0;
+function colorOf(node) {
+  if (node.kind === "unresolved") return "#585b70";
+  if (node.kind === "keyword") return "#585b70";
+  if (!(node.group in groupColor)) {
+    groupColor[node.group] = PALETTE[paletteIdx++ % PALETTE.length];
+  }
+  return groupColor[node.group];
+}
+
+const degree = {};
+DATA.links.forEach(l => {
+  degree[l.source] = (degree[l.source] || 0) + 1;
+  degree[l.target] = (degree[l.target] || 0) + 1;
+});
+const inbound = {}, outbound = {};
+DATA.links.forEach(l => {
+  (outbound[l.source] = outbound[l.source] || []).push(l.target);
+  (inbound[l.target] = inbound[l.target] || []).push(l.source);
+});
+
+document.getElementById("title").textContent =
+  (META.mode === "ast" ? "AST: " : "PL/SQL " + META.mode + " graph: ") + META.source;
+document.getElementById("meta").textContent =
+  DATA.nodes.length + " nodes, " + DATA.links.length + " links" +
+  (META.files ? ", " + META.files + " files parsed" : "");
+
+const nodeById = {};
+DATA.nodes.forEach(n => nodeById[n.id] = n);
+
+function isTest(n) {
+  return /(^|\.)ut_/.test(n.id) || /testcase/i.test(n.file || "");
+}
+
+let searchTerm = "";
+let highlighted = null;
+
+/* performance mode: cheap GL lines instead of tube geometry, low poly
+   nodes, no particles, pixel ratio 1, capped physics, idle render pause */
+const BIG_GRAPH = DATA.nodes.length > 1500 || DATA.links.length > 4000;
+let perf = BIG_GRAPH;
+
+function currentData() {
+  const hideIso = document.getElementById("hideIsolated").checked;
+  const hideTests = document.getElementById("hideTests").checked;
+  const keep = n => (!hideIso || degree[n.id]) && (!hideTests || !isTest(n));
+  const nodes = DATA.nodes.filter(keep);
+  const ids = new Set(nodes.map(n => n.id));
+  const links = DATA.links.filter(l => {
+    const s = typeof l.source === "object" ? l.source.id : l.source;
+    const t = typeof l.target === "object" ? l.target.id : l.target;
+    return ids.has(s) && ids.has(t);
+  });
+  return { nodes, links };
+}
+
+const Graph = ForceGraph3D({
+    rendererConfig: { antialias: false, powerPreference: "high-performance" }
+  })(document.getElementById("graph"))
+  .backgroundColor("#0b0e14")
+  .nodeLabel(n => "<b>" + n.name + "</b><br>" + (n.group !== n.id ? n.group + "<br>" : "") +
+                  (n.file || ""))
+  .nodeColor(n => {
+    if (searchTerm && (n.id.includes(searchTerm) || n.name.includes(searchTerm))) return "#ffffff";
+    if (highlighted) {
+      if (n.id === highlighted) return "#ffffff";
+      if ((outbound[highlighted] || []).includes(n.id)) return "#a6e3a1";
+      if ((inbound[highlighted] || []).includes(n.id)) return "#f38ba8";
+      return "#2a3040";
+    }
+    return colorOf(n);
+  })
+  .nodeVal(n => Math.max(1, Math.sqrt(degree[n.id] || 1) * 1.5 + (n.subCount || 0) * .15))
+  .nodeOpacity(.92)
+  .linkColor(l => {
+    if (!highlighted) return "#3a4154";
+    const s = typeof l.source === "object" ? l.source.id : l.source;
+    const t = typeof l.target === "object" ? l.target.id : l.target;
+    return (s === highlighted || t === highlighted) ? "#f9e2af" : "#1e2330";
+  })
+  .linkOpacity(.35)
+  .linkDirectionalParticleSpeed(.006)
+  .linkDirectionalParticleWidth(1.6)
+  .onNodeClick(node => {
+    highlighted = node.id;
+    showDetails(node);
+    const dist = 140;
+    const ratio = 1 + dist / Math.hypot(node.x, node.y, node.z || 1);
+    Graph.cameraPosition({ x: node.x * ratio, y: node.y * ratio, z: node.z * ratio }, node, 900);
+    Graph.refresh();
+  })
+  .onBackgroundClick(() => {
+    highlighted = null;
+    document.getElementById("details").style.display = "none";
+    Graph.refresh();
+  });
+
+if (META.dag) {
+  Graph.dagMode("td").dagLevelDistance(45);
+}
+
+function applyPerf() {
+  document.getElementById("perfMode").checked = perf;
+  document.getElementById("particles").disabled = perf;
+  /* width 0 renders links as plain GL lines, anything above as 3D tubes */
+  Graph.linkWidth(perf ? 0 : (l => Math.min(4, .4 + Math.log2(l.weight || 1))));
+  Graph.nodeResolution(perf ? 4 : 8);
+  Graph.linkDirectionalParticles(l =>
+    !perf && document.getElementById("particles").checked ? Math.min(4, l.weight) : 0);
+  Graph.cooldownTicks(perf ? 250 : Infinity);
+  Graph.renderer().setPixelRatio(perf ? 1 : (window.devicePixelRatio || 1));
+  if (!perf) resumeRendering();
+}
+
+/* pause the render loop when idle so an untouched tab uses no GPU */
+let idleTimer = null;
+let renderPaused = false;
+function resumeRendering() {
+  if (renderPaused) { Graph.resumeAnimation(); renderPaused = false; }
+}
+function scheduleIdlePause() {
+  clearTimeout(idleTimer);
+  if (!perf) return;
+  idleTimer = setTimeout(() => {
+    if (perf && !renderPaused) { Graph.pauseAnimation(); renderPaused = true; }
+  }, 5000);
+}
+function kick() { resumeRendering(); scheduleIdlePause(); }
+Graph.onEngineStop(() => scheduleIdlePause());
+["pointerdown", "pointermove", "wheel", "keydown", "touchstart"].forEach(ev =>
+  document.getElementById("graph").addEventListener(ev, kick, { passive: true }));
+
+applyPerf();
+Graph.graphData(currentData());
+document.getElementById("perfMode").addEventListener("change", e => {
+  perf = e.target.checked;
+  applyPerf();
+  Graph.refresh();
+});
+
+function showDetails(node) {
+  document.getElementById("details").style.display = "block";
+  document.getElementById("dName").textContent = node.id;
+  document.getElementById("dKind").textContent = node.kind +
+    (node.subCount ? ", " + node.subCount + " subprograms" : "");
+  document.getElementById("dFile").textContent = node.file || "";
+  const fill = (elId, ids) => {
+    const ul = document.getElementById(elId);
+    ul.innerHTML = "";
+    [...new Set(ids)].sort().forEach(id => {
+      const li = document.createElement("li");
+      li.textContent = id;
+      li.onclick = () => { const n = nodeById[id]; if (n) Graph.onNodeClick()(
+        Graph.graphData().nodes.find(g => g.id === id) || n); };
+      ul.appendChild(li);
+    });
+    if (!ids.length) ul.innerHTML = "<li style='color:#585b70;cursor:default'>none</li>";
+  };
+  fill("dOut", outbound[node.id] || []);
+  fill("dIn", inbound[node.id] || []);
+}
+
+document.getElementById("search").addEventListener("input", e => {
+  searchTerm = e.target.value.trim().toLowerCase();
+  const hits = searchTerm
+    ? DATA.nodes.filter(n => n.id.includes(searchTerm) || n.name.includes(searchTerm)).length
+    : 0;
+  document.getElementById("hits").textContent = searchTerm ? hits + " match(es)" : "";
+  Graph.refresh();
+});
+["hideIsolated", "hideTests"].forEach(id =>
+  document.getElementById(id).addEventListener("change", () => Graph.graphData(currentData())));
+document.getElementById("particles").addEventListener("change", () => Graph.refresh());
+</script>
+</body>
+</html>

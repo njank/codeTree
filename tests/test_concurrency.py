@@ -6,17 +6,18 @@ data corruption, or _in_transaction flag races.
 """
 
 import threading
-import tempfile
 
 import pytest
 
 from codetree.graph.store import GraphStore
 from codetree.graph.models import SymbolNode, Edge
+from tests.mcp_compat import tool_fns
+from tests.temp_repo import temp_repo
 
 
 @pytest.fixture
 def store():
-    with tempfile.TemporaryDirectory() as tmp:
+    with temp_repo() as tmp:
         s = GraphStore(tmp)
         s.open()
         yield s
@@ -161,15 +162,11 @@ class TestGraphStoreConcurrency:
 
         errors = []
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with temp_repo() as tmp:
             # Create a minimal Python file so the indexer has something to work with
             (Path(tmp) / "hello.py").write_text("def greet(): pass\n")
             mcp = create_server(tmp)
-            tools = {
-                c.split("@")[0].replace("tool:", ""): v.fn
-                for c, v in mcp.local_provider._components.items()
-                if c.startswith("tool:")
-            }
+            tools = tool_fns(mcp)
 
             def call_index_status():
                 try:

@@ -10,12 +10,8 @@ import pytest
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    key = f"tool:{name}@"
-    tool = mcp.local_provider._components.get(key)
-    if tool is None:
-        raise KeyError(f"Tool '{name}' not registered. Keys: {list(mcp.local_provider._components)}")
-    return tool.fn
+from tests.mcp_compat import tool_fn as _tool
+from fastmcp.exceptions import ToolError
 
 
 # ─── get_file_skeleton ────────────────────────────────────────────────────────
@@ -86,8 +82,8 @@ class TestGetFileSkeleton:
 
     def test_unknown_file_returns_not_found(self, sample_repo):
         fn = _tool(create_server(str(sample_repo)), "get_file_skeleton")
-        result = fn(file_path="nonexistent.py")
-        assert "not found" in result.lower()
+        with pytest.raises(ToolError, match="not found"):
+            fn(file_path="nonexistent.py")
 
     # — struct / interface keywords —
 
@@ -223,13 +219,13 @@ class TestGetSymbol:
 
     def test_missing_symbol_returns_not_found(self, sample_repo):
         fn = _tool(create_server(str(sample_repo)), "get_symbol")
-        result = fn(file_path="calculator.py", symbol_name="nonexistent")
-        assert "not found" in result.lower()
+        with pytest.raises(ToolError, match="not found"):
+            fn(file_path="calculator.py", symbol_name="nonexistent")
 
     def test_missing_file_returns_not_found(self, sample_repo):
         fn = _tool(create_server(str(sample_repo)), "get_symbol")
-        result = fn(file_path="ghost.py", symbol_name="anything")
-        assert "not found" in result.lower()
+        with pytest.raises(ToolError, match="not found"):
+            fn(file_path="ghost.py", symbol_name="anything")
 
 
 # ─── find_references ──────────────────────────────────────────────────────────
@@ -342,3 +338,40 @@ class TestGetCallGraph:
         result = fn(file_path="models.py", function_name="get_user_by_email")
         # get_user_by_email is imported and potentially used in services.py
         assert "models.py" in result or "services.py" in result
+
+
+# ─── graph store lifecycle ────────────────────────────────────────────────────
+
+class TestGraphStoreLifecycle:
+    """Windows cannot delete .codetree/graph.db while the handle is open,
+    so a temp repo must close its store before the directory goes away.
+    These assertions hold on every platform; only the consequence of
+    breaking them is Windows-specific (WinError 32 on cleanup)."""
+
+    def test_temp_repo_closes_graph_store(self):
+        from pathlib import Path
+        from codetree import server as server_mod
+        from tests.temp_repo import temp_repo
+
+        with temp_repo() as tmp:
+            (Path(tmp) / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+            create_server(tmp)
+            assert server_mod._OPEN_STORES, "server did not register its store"
+        assert not server_mod._OPEN_STORES, "store outlived the temp repo"
+
+    def test_close_all_stores_is_idempotent(self, sample_repo):
+        from codetree import server as server_mod
+
+        create_server(str(sample_repo))
+        server_mod.close_all_stores()
+        server_mod.close_all_stores()
+        assert not server_mod._OPEN_STORES
+
+    def test_atexit_registered_once(self, sample_repo):
+        from codetree import server as server_mod
+
+        create_server(str(sample_repo))
+        create_server(str(sample_repo))
+        # One callback for the process, not one per created server.
+        assert server_mod._ATEXIT_REGISTERED is True
+        assert len(server_mod._OPEN_STORES) == 2

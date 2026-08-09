@@ -1,5 +1,23 @@
 import pytest
 
+from codetree.server import close_all_stores
+
+
+@pytest.fixture(autouse=True)
+def _close_graph_stores():
+    """Safety net: close any graph store a test left open.
+
+    Tests that build a repo inside a temporary directory must use
+    tests.temp_repo.temp_repo(), which closes stores *before* the
+    directory is removed. This fixture runs after that, so it cannot
+    rescue such a test on Windows. What it does do is stop stores and
+    their atexit references piling up across a full run: before this,
+    every create_server() call registered its own atexit callback and
+    kept its store alive until the interpreter exited.
+    """
+    yield
+    close_all_stores()
+
 
 @pytest.fixture
 def sample_repo(tmp_path):

@@ -206,5 +206,5 @@ The tree-sitter Python bindings have breaking changes from older docs:
 - Module-level parser/language globals: `_PARSER`, `_LANGUAGE`
 - Skeleton results are deduplicated by `(name, line)` and sorted by line number
 - Indexer `SKIP_DIRS` includes `.venv`, `node_modules`, `__pycache__`, `.git` — without this, crawling `.venv` causes Codex timeout
-- FastMCP tool access in tests: `mcp.local_provider._components[f"tool:{name}@"].fn`
+- FastMCP tool access in tests: `tool_fn(mcp, name)` / `tool_fns(mcp)` from `tests/mcp_compat.py` (public `get_tool()` API first, private 3.x registry as fallback — never touch `local_provider._components` directly)
 - **Doc sync rule**: When tools are added, removed, or changed, update all 5 doc files: `README.md`, `TOOLS_GUIDE.md`, `LANDING_PAGE.md`, `CLAUDE.md`, `AGENTS.md`

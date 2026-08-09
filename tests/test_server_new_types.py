@@ -1,6 +1,7 @@
 """Tests that the MCP server correctly formats new symbol types (trait, enum, type)."""
 import pytest
 from codetree.server import create_server
+from tests.mcp_compat import tool_fn
 
 
 @pytest.fixture
@@ -42,7 +43,7 @@ class Circle implements Shape {
 
 def test_skeleton_shows_rust_traits_and_enums(extended_repo):
     mcp = create_server(str(extended_repo))
-    fn = mcp.local_provider._components["tool:get_file_skeleton@"].fn
+    fn = tool_fn(mcp, "get_file_skeleton")
     output = fn(file_path="traits.rs")
     assert "trait Display" in output
     assert "enum Color" in output
@@ -51,7 +52,7 @@ def test_skeleton_shows_rust_traits_and_enums(extended_repo):
 
 def test_skeleton_shows_java_enums(extended_repo):
     mcp = create_server(str(extended_repo))
-    fn = mcp.local_provider._components["tool:get_file_skeleton@"].fn
+    fn = tool_fn(mcp, "get_file_skeleton")
     output = fn(file_path="enums.java")
     assert "enum Status" in output
     assert "def label" in output
@@ -59,7 +60,7 @@ def test_skeleton_shows_java_enums(extended_repo):
 
 def test_skeleton_shows_ts_type_aliases(extended_repo):
     mcp = create_server(str(extended_repo))
-    fn = mcp.local_provider._components["tool:get_file_skeleton@"].fn
+    fn = tool_fn(mcp, "get_file_skeleton")
     output = fn(file_path="types.ts")
     assert "type Props" in output
     assert "type Result" in output
@@ -69,7 +70,7 @@ def test_skeleton_shows_ts_type_aliases(extended_repo):
 
 def test_get_symbol_rust_trait(extended_repo):
     mcp = create_server(str(extended_repo))
-    fn = mcp.local_provider._components["tool:get_symbol@"].fn
+    fn = tool_fn(mcp, "get_symbol")
     output = fn(file_path="traits.rs", symbol_name="Display")
     assert "trait Display" in output
     assert "fn fmt" in output
@@ -77,35 +78,35 @@ def test_get_symbol_rust_trait(extended_repo):
 
 def test_get_symbol_rust_enum(extended_repo):
     mcp = create_server(str(extended_repo))
-    fn = mcp.local_provider._components["tool:get_symbol@"].fn
+    fn = tool_fn(mcp, "get_symbol")
     output = fn(file_path="traits.rs", symbol_name="Color")
     assert "enum Color" in output
 
 
 def test_get_symbol_java_enum(extended_repo):
     mcp = create_server(str(extended_repo))
-    fn = mcp.local_provider._components["tool:get_symbol@"].fn
+    fn = tool_fn(mcp, "get_symbol")
     output = fn(file_path="enums.java", symbol_name="Status")
     assert "enum Status" in output
 
 
 def test_get_symbol_ts_type_alias(extended_repo):
     mcp = create_server(str(extended_repo))
-    fn = mcp.local_provider._components["tool:get_symbol@"].fn
+    fn = tool_fn(mcp, "get_symbol")
     output = fn(file_path="types.ts", symbol_name="Props")
     assert "Props" in output
 
 
 def test_get_symbol_ts_interface(extended_repo):
     mcp = create_server(str(extended_repo))
-    fn = mcp.local_provider._components["tool:get_symbol@"].fn
+    fn = tool_fn(mcp, "get_symbol")
     output = fn(file_path="types.ts", symbol_name="Shape")
     assert "interface Shape" in output
 
 
 def test_get_symbol_ts_method(extended_repo):
     mcp = create_server(str(extended_repo))
-    fn = mcp.local_provider._components["tool:get_symbol@"].fn
+    fn = tool_fn(mcp, "get_symbol")
     output = fn(file_path="types.ts", symbol_name="area")
     assert "area()" in output
 
@@ -117,7 +118,7 @@ class Calculator {
 }
 """)
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_symbol@"].fn
+    fn = tool_fn(mcp, "get_symbol")
     output = fn(file_path="calc.js", symbol_name="add")
     assert "add(a, b)" in output
 
@@ -131,6 +132,6 @@ type Server struct{ port int }
 func (s *Server) Start() error { return nil }
 """)
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_symbol@"].fn
+    fn = tool_fn(mcp, "get_symbol")
     output = fn(file_path="server.go", symbol_name="Start")
     assert "func (s *Server) Start()" in output

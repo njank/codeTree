@@ -1,11 +1,89 @@
+import atexit
 import functools
 import sys
 import threading
 import time
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware
 from pathlib import Path
+from . import __version__
 from .indexer import Indexer, _norm_rel
 from .cache import Cache
+from .cancellation import CANCELLED_REQUESTS, CancelledWork
+
+
+INSTRUCTIONS = """\
+codeTree answers structural questions about one indexed repository using \
+tree-sitter parsing and a symbol graph, so you can navigate code without \
+reading whole files.
+
+Start with get_repository_map on an unfamiliar repo: it names the entry \
+points, hotspots and languages. Use resolve_symbol to turn a bare name like \
+'add' into a qualified symbol before calling tools that want one. \
+get_file_skeleton is the cheap way to see what a file contains; get_symbol \
+fetches a single definition's source.
+
+Every file_path argument is relative to the repo root and uses forward \
+slashes. Every tool is read-only: nothing here modifies the repository.
+
+On a cold start the index may still be building. Tools then answer "still \
+indexing" with retry: true rather than failing. That is not an error: call \
+index_status and retry once it reports ready.\
+"""
+"""Server usage guidance, sent in server/discover and the legacy initialize
+result. Clients may put this in the model's system prompt, so it has to earn
+its tokens: orientation, the two conventions that are easy to get wrong
+(repo-relative POSIX paths, read-only), and the retry contract from step 2.
+"""
+
+
+# ── Graph store lifecycle ────────────────────────────────────────────────────
+# Every server opens a SQLite graph store and holds the handle for the life
+# of the process. Windows refuses to delete a file while a handle on it is
+# open, so anything that creates a server inside a temporary directory (the
+# test suite, most of all) needs a deterministic close. Relying on atexit
+# alone also leaked one callback per created server, each pinning its store
+# alive until interpreter exit.
+_OPEN_STORES: list[tuple[str, object]] = []
+_STORES_LOCK = threading.Lock()
+_ATEXIT_REGISTERED = False
+
+
+def _canonical_root(root: str) -> str:
+    try:
+        return str(Path(root).resolve())
+    except OSError:  # unresolvable path: fall back to the literal string
+        return str(root)
+
+
+def _register_store(root: str, store) -> None:
+    """Track an open graph store so it can be closed deterministically."""
+    global _ATEXIT_REGISTERED
+    with _STORES_LOCK:
+        _OPEN_STORES.append((_canonical_root(root), store))
+        if not _ATEXIT_REGISTERED:
+            atexit.register(close_all_stores)
+            _ATEXIT_REGISTERED = True
+
+
+def close_store(root: str) -> None:
+    """Close any graph store opened for `root`. Idempotent."""
+    target = _canonical_root(root)
+    with _STORES_LOCK:
+        matching = [entry for entry in _OPEN_STORES if entry[0] == target]
+        _OPEN_STORES[:] = [e for e in _OPEN_STORES if e[0] != target]
+    for _root, store in matching:
+        store.close()
+
+
+def close_all_stores() -> None:
+    """Close every graph store this process opened. Idempotent."""
+    with _STORES_LOCK:
+        entries = list(_OPEN_STORES)
+        _OPEN_STORES.clear()
+    for _root, store in entries:
+        store.close()
 
 
 def _log(msg: str) -> None:
@@ -15,18 +93,259 @@ def _log(msg: str) -> None:
     print(f"[codetree] {msg}", file=sys.stderr, flush=True)
 
 
+def _first_attr(obj, *names, default=None):
+    """First non-None attribute among `names` - tolerates MCP SDK v1
+    camelCase (`protocolVersion`) and SDK v2 snake_case (`protocol_version`)
+    model spellings.
+
+    Pass the snake_case name first: SDK v2 keeps the camelCase spelling as a
+    deprecation shim that warns on access, and a future major will drop it.
+    """
+    for name in names:
+        value = getattr(obj, name, None)
+        if value is not None:
+            return value
+    return default
+
+
+class _CancelWatch(Middleware):
+    """Records the request id from `notifications/cancelled`.
+
+    The id has to be correlated: a sessionless client can have several calls
+    in flight, and a bare "something was cancelled" flag would abort work
+    nobody cancelled. FastMCP hands the cancelled notification's params
+    through as `context.message`, which is a plain dict here rather than a
+    model with `.params` - the same shape inconsistency the protocol probe
+    works around. Both spellings are tried, and `tests/test_cancellation.py`
+    fails loudly if neither matches after an SDK bump.
+    """
+
+    async def on_notification(self, context, call_next):
+        try:
+            if context.method == "notifications/cancelled":
+                request_id = _cancelled_request_id(context.message)
+                if request_id is not None:
+                    CANCELLED_REQUESTS.cancel(request_id)
+                    _log(f"client cancelled request {request_id}")
+        except Exception as exc:
+            _log(f"cancel watch failed: {exc}")
+        return await call_next(context)
+
+
+def _cancelled_request_id(message):
+    """Pull `requestId` out of a cancelled notification, either shape."""
+    if isinstance(message, dict):
+        return message.get("requestId", message.get("request_id"))
+    params = getattr(message, "params", None) or message
+    return _first_attr(params, "request_id", "requestId")
+
+
+def _cancel_check():
+    """Return a no-argument callable reporting whether this request was
+    cancelled. Falls back to "never cancelled" outside a request."""
+    try:
+        from fastmcp.server.dependencies import get_context
+        request_id = get_context().request_id
+    except Exception:
+        return lambda: False
+    return lambda: CANCELLED_REQUESTS.is_cancelled(request_id)
+
+
+READY_TIMEOUT_S = 20.0
+"""How long a gated tool waits for startup indexing before answering with a
+retry hint instead of holding the client's request open.
+
+The modern era removed the handshake, so a client's first message can be
+`tools/call` while background indexing is still running. An unbounded wait
+also pins an anyio worker thread, and there are only 40: measured, 40 calls
+blocked on indexing starve even `index_status`, the one tool documented as
+never blocking. Module level so tests can shorten it.
+"""
+
+CATALOG_CACHE_TTL_S = 3600
+"""Freshness hint (SEP-2549) for our cacheable list results, in seconds.
+
+Our tool catalog is fixed when the server object is built and cannot change
+while the process lives, so an hour is honest rather than optimistic. It
+lets a client skip `tools/list` on reconnect, which is the point: a stable
+catalog keeps the upstream prompt cache stable too.
+
+FastMCP applies one hint uniformly to every cacheable method. Today that is
+only `tools/list` and `server/discover`, since codeTree registers no
+resources or prompts. Adding resources later means revisiting this: repo
+content is neither hour-stable nor `public`.
+
+The scope is `public` because the catalog holds no repo-specific or
+per-caller data; it is byte-identical for every caller of every codeTree
+server. Left unset, FastMCP emits `ttlMs: 0` / `private`, which is
+conformant but tells clients never to cache.
+"""
+
+READ_ONLY_TOOL = {
+    "readOnlyHint": True,
+    "idempotentHint": True,
+    "openWorldHint": False,
+    "destructiveHint": False,
+}
+"""Behaviour annotations shared by every codeTree tool.
+
+All 23 read the index and the repo and write nothing, so none of them needs
+a confirmation prompt. `openWorldHint` is False because the domain is the
+one indexed repository: even git_history only shells out to the local git.
+"""
+
+MODERN_ERA_FLOOR = "2026-07-28"
+"""First protocol revision with per-request metadata and no handshake.
+
+Versions are ISO dates, so a string compare orders them. Kept local rather
+than importing mcp_types.version.MODERN_PROTOCOL_VERSIONS so the probe
+still classifies a revision newer than the installed SDK knows about.
+"""
+
+
+class _ProtocolProbe(Middleware):
+    """Logs which MCP protocol era each client is served on, to stderr
+    (visible in Claude Desktop's logs/mcp-server-*.log).
+
+    Purely observational, and the one instrument that tells us when a
+    client moves to the stateless 2026-07-28 spec. It must not go quiet at
+    exactly that moment, which is why the era line comes from `on_request`
+    and not from `on_initialize`: modern clients never send `initialize`,
+    so an initialize-only probe reports "no modern clients" identically
+    whether the client is still legacy or the hook stopped firing.
+
+    `request_context.protocol_version` and `session.client_params` are
+    populated on every request in both eras (the SDK synthesises the
+    params from per-request `_meta` on the modern era), so one hook covers
+    both. Errors here must never break a request.
+    """
+
+    def __init__(self, sink=None):
+        self._sink = sink if sink is not None else _log
+        self._seen: set = set()
+
+    def _write(self, message: str) -> None:
+        """Send one line to the sink, swallowing sink failures.
+
+        The probe is observational. A sink that raises (a closed stderr,
+        say) must never be able to fail the request it is watching, and
+        that includes the sink call inside an error handler.
+        """
+        try:
+            self._sink(message)
+        except Exception:
+            pass
+
+    def _emit_once(self, key: tuple, message: str) -> None:
+        """Log `message` the first time `key` is seen. stdio means one
+        client per process, so this is normally a single line per run."""
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        self._write(message)
+
+    def _request_context(self, context):
+        fastmcp_context = getattr(context, "fastmcp_context", None)
+        return getattr(fastmcp_context, "request_context", None)
+
+    async def on_request(self, context, call_next):
+        try:
+            request_context = self._request_context(context)
+            if request_context is not None:
+                version = _first_attr(
+                    request_context, "protocol_version", "protocolVersion",
+                    default="?",
+                )
+                era = "modern" if version >= MODERN_ERA_FLOOR else "legacy"
+                session = getattr(request_context, "session", None)
+                params = getattr(session, "client_params", None)
+                info = _first_attr(params, "client_info", "clientInfo")
+                # On the legacy era the `initialize` request itself arrives
+                # before the session records who the client is. Skip that one
+                # rather than log "client=?/?": on_initialize reports the
+                # details, and the next request carries the identity.
+                if info is not None:
+                    name = getattr(info, "name", "?")
+                    info_version = getattr(info, "version", "?")
+                    self._emit_once(
+                        ("era", version, name, info_version),
+                        f"serving protocolVersion={version} ({era} era) "
+                        f"to client={name}/{info_version}",
+                    )
+        except Exception as exc:
+            self._write(f"protocol probe (request) failed: {exc}")
+        return await call_next(context)
+
+    async def on_discover(self, context, call_next):
+        """Modern-era capability probe. Absent on FastMCP 3.x, where the
+        base class simply never calls it."""
+        try:
+            self._emit_once(("discover",), "client sent server/discover")
+        except Exception as exc:
+            self._write(f"protocol probe (discover) failed: {exc}")
+        return await call_next(context)
+
+    async def on_initialize(self, context, call_next):
+        """Legacy handshake only. Modern clients never reach this."""
+        try:
+            params = getattr(context.message, "params", None)
+            info = _first_attr(params, "client_info", "clientInfo")
+            offered = _first_attr(
+                params, "protocol_version", "protocolVersion", default="?"
+            )
+            self._write(
+                f"client initialize: protocolVersion={offered} "
+                f"client={getattr(info, 'name', '?')}/{getattr(info, 'version', '?')}"
+            )
+        except Exception as exc:
+            self._write(f"protocol probe (initialize) failed: {exc}")
+        result = await call_next(context)
+        try:
+            if result is not None:
+                negotiated = _first_attr(
+                    result, "protocol_version", "protocolVersion", default="?"
+                )
+                self._write(f"negotiated protocolVersion={negotiated}")
+        except Exception as exc:
+            self._write(f"protocol probe (result) failed: {exc}")
+        return result
+
+
 def create_server(root: str, include: list[str] | None = None,
                   exclude: list[str] | None = None,
                   background: bool = False) -> FastMCP:
-    mcp = FastMCP("codetree")
+    mcp = FastMCP("codetree", version=__version__, instructions=INSTRUCTIONS,
+                  cache_ttl=CATALOG_CACHE_TTL_S, cache_scope="public")
+    try:
+        mcp.add_middleware(_ProtocolProbe())
+        mcp.add_middleware(_CancelWatch())
+    except Exception as exc:  # observational only - never block startup
+        _log(f"protocol probe not installed: {exc}")
     root_path = Path(root)
     _t_start = time.perf_counter()
     _log(f"starting: root={root}"
          + (f" include={include}" if include else "")
          + (f" exclude={exclude}" if exclude else ""))
 
+    def _require_valid_path(file_path: str | None) -> None:
+        """Raise ToolError if file_path escapes the repo root.
+
+        The raising form is for single-target tools, where a bad path means
+        the whole call is wrong: raising flags the result `isError: true`,
+        which is what tells the model to fix its argument and retry rather
+        than read the message as an answer. Batch tools keep the returning
+        `_validate_path` below, so one bad entry does not discard the
+        results for the others.
+        """
+        if error := _validate_path(file_path):
+            raise ToolError(error)
+
     def _validate_path(file_path: str | None, _root: Path = root_path) -> str | None:
-        """Return an error string if file_path escapes the repo root, else None."""
+        """Return an error string if file_path escapes the repo root, else None.
+
+        Used by the batch tools for per-item reporting. Single-target tools
+        use _require_valid_path.
+        """
         if not file_path:
             return None  # Optional paths — let downstream handle None/empty
         # Reject absolute paths immediately (OS-specific safety before resolve)
@@ -41,8 +360,10 @@ def create_server(root: str, include: list[str] | None = None,
 
     # ── Startup state ─────────────────────────────────────────────────────
     # In background mode the MCP handshake is answered immediately while
-    # indexing runs in a worker thread; every tool call blocks on `ready`
-    # via _ensure_ready() before touching indexer/graph state.
+    # indexing runs in a worker thread; every tool call waits on `ready`
+    # via _ensure_ready() before touching indexer/graph state, bounded by
+    # READY_TIMEOUT_S so a call that arrives mid-index answers with a retry
+    # hint instead of holding the client's request open.
     indexer: Indexer | None = None
     graph_store = None
     graph_queries = None
@@ -97,14 +418,13 @@ def create_server(root: str, include: list[str] | None = None,
             cache.save()
 
             # Build persistent graph
-            import atexit
             from .graph.store import GraphStore
             from .graph.builder import GraphBuilder
             from .graph.queries import GraphQueries
 
             graph_store = GraphStore(root)
             graph_store.open()
-            atexit.register(graph_store.close)
+            _register_store(root, graph_store)
             graph_builder = GraphBuilder(root, graph_store)
             _stats = graph_builder.build(indexer=indexer)
             graph_queries = GraphQueries(graph_store)
@@ -128,26 +448,69 @@ def create_server(root: str, include: list[str] | None = None,
     else:
         _startup()
 
-    def _ensure_ready() -> str | None:
-        """Block until background indexing finished; return error text if it failed."""
+    def _still_indexing() -> dict:
+        """Retry signal for a call that arrived while indexing is running."""
+        elapsed = time.perf_counter() - _t_start
+        files = len(indexer._index) if indexer is not None else 0
+        return {
+            "status": "indexing",
+            "retry": True,
+            "detail": (
+                f"codetree is still indexing this repository "
+                f"({elapsed:.0f}s elapsed, {files} files so far). This is not "
+                f"an error: call index_status to check progress, then retry."
+            ),
+        }
+
+    def _ensure_ready() -> dict | None:
+        """Wait for background indexing, bounded by READY_TIMEOUT_S.
+
+        Returns None once the index is usable, otherwise a dict saying why
+        not: `error` for a failed startup, `status`/`retry`/`detail` for
+        indexing that is still running.
+        """
         if not ready.is_set():
             _log("tool call waiting for indexing to finish...")
-            ready.wait()
+            if not ready.wait(READY_TIMEOUT_S):
+                _log(f"tool call gave up after {READY_TIMEOUT_S}s; "
+                     f"answering with a retry hint")
+                return _still_indexing()
         if startup_error:
-            return f"codetree startup failed: {startup_error}"
+            return {"error": f"codetree startup failed: {startup_error}"}
         return None
 
     def _tool(*d_args, **d_kwargs):
-        """Drop-in for mcp.tool() that gates calls on startup completion."""
+        """Drop-in for mcp.tool() that gates calls on startup completion.
+
+        Also defaults the read-only annotations. Every codeTree tool reads
+        and never writes, so declaring it once here beats repeating it on
+        23 decorators; a caller can still pass `annotations=` to override.
+        Clients use these to decide what needs a human in the loop, which
+        matters more now that a sessionless client can call a tool as its
+        very first message.
+        """
+        d_kwargs.setdefault("annotations", READ_ONLY_TOOL)
         decorator = mcp.tool(*d_args, **d_kwargs)
 
         def decorate(fn):
             @functools.wraps(fn)
             def gated(*args, **kwargs):
-                err = _ensure_ready()
-                if err is not None:
-                    return {"error": err} if fn.__annotations__.get("return") is dict else err
-                return fn(*args, **kwargs)
+                blocked = _ensure_ready()
+                if blocked is not None:
+                    if fn.__annotations__.get("return") is dict:
+                        return blocked
+                    return blocked.get("error") or blocked["detail"]
+                try:
+                    return fn(*args, **kwargs)
+                except CancelledWork as stopped:
+                    # The client is never told: a cancelled request is not
+                    # answered. Returning rather than propagating keeps a
+                    # traceback out of the server log.
+                    _log(f"stopped cancelled work: {stopped}")
+                    message = f"Cancelled: {stopped}"
+                    if fn.__annotations__.get("return") is dict:
+                        return {"status": "cancelled", "detail": message}
+                    return message
             return decorator(gated)
         return decorate
 
@@ -212,11 +575,10 @@ def create_server(root: str, include: list[str] | None = None,
             file_path: path relative to the repo root (e.g., "src/main.py" or "calculator.py")
             format: "full" (default, verbose, includes syntax warnings) or "compact" (abbreviated, fewer tokens, no syntax warnings)
         """
-        if err := _validate_path(file_path):
-            return err
+        _require_valid_path(file_path)
         skeleton = indexer.get_skeleton(file_path)
         if not skeleton:
-            return f"File not found or empty: {file_path}"
+            raise ToolError(f"File not found or empty: {file_path}")
 
         entry = indexer.get_entry(file_path)
         has_errors = entry.has_errors if entry else False
@@ -230,11 +592,10 @@ def create_server(root: str, include: list[str] | None = None,
             file_path: path relative to the repo root (e.g., "src/main.py" or "calculator.py")
             symbol_name: name of the function or class to retrieve
         """
-        if err := _validate_path(file_path):
-            return err
+        _require_valid_path(file_path)
         result = indexer.get_symbol(file_path, symbol_name)
         if result is None:
-            return f"Symbol '{symbol_name}' not found in {file_path}"
+            raise ToolError(f"Symbol '{symbol_name}' not found in {file_path}")
         source, line = result
         return f"# {file_path}:{line}\n{source}"
 
@@ -266,8 +627,7 @@ def create_server(root: str, include: list[str] | None = None,
             Callee names listed under "calls" can be located with
             find_references(symbol_name) to find where they are defined.
         """
-        if err := _validate_path(file_path):
-            return err
+        _require_valid_path(file_path)
         graph = indexer.get_call_graph(file_path, function_name)
         lines = [f"Call graph for '{function_name}':"]
 
@@ -294,11 +654,10 @@ def create_server(root: str, include: list[str] | None = None,
         Args:
             file_path: path relative to the repo root (e.g., "src/main.py" or "calculator.py")
         """
-        if err := _validate_path(file_path):
-            return err
+        _require_valid_path(file_path)
         entry = indexer.get_entry(file_path)
         if entry is None:
-            return f"File not found: {file_path}"
+            raise ToolError(f"File not found: {file_path}")
         imports = entry.plugin.extract_imports(entry.source)
         if not imports:
             return f"No imports found in {file_path}"
@@ -369,14 +728,13 @@ def create_server(root: str, include: list[str] | None = None,
             file_path: path relative to the repo root (e.g., "src/main.py" or "calculator.py")
             function_name: name of the function to analyze
         """
-        if err := _validate_path(file_path):
-            return err
+        _require_valid_path(file_path)
         entry = indexer.get_entry(file_path)
         if entry is None:
-            return f"File not found: {file_path}"
+            raise ToolError(f"File not found: {file_path}")
         result = entry.plugin.compute_complexity(entry.source, function_name)
         if result is None:
-            return f"Function '{function_name}' not found in {file_path}"
+            raise ToolError(f"Function '{function_name}' not found in {file_path}")
         breakdown = result["breakdown"]
         line = f"Complexity of {function_name}() in {file_path}: {result['total']}"
         if breakdown:
@@ -392,10 +750,9 @@ def create_server(root: str, include: list[str] | None = None,
             file_path: optional — if given, only check this file. Otherwise scans entire repo.
         """
         if file_path is not None:
-            if err := _validate_path(file_path):
-                return err
+            _require_valid_path(file_path)
         if file_path and indexer.get_entry(file_path) is None:
-            return f"File not found: {file_path}"
+            raise ToolError(f"File not found: {file_path}")
         dead = indexer.find_dead_code(file_path=file_path)
         if not dead:
             scope = file_path if file_path else "the repo"
@@ -424,10 +781,9 @@ def create_server(root: str, include: list[str] | None = None,
             file_path: path relative to the repo root
             symbol_name: name of the function/method to analyze
         """
-        if err := _validate_path(file_path):
-            return err
+        _require_valid_path(file_path)
         if indexer.get_entry(file_path) is None:
-            return f"File not found: {file_path}"
+            raise ToolError(f"File not found: {file_path}")
         result = indexer.get_blast_radius(file_path, symbol_name)
         lines = [f"Blast radius for {symbol_name}() in {file_path}:"]
 
@@ -468,9 +824,9 @@ def create_server(root: str, include: list[str] | None = None,
             min_lines: minimum function line count to consider (default 5).
         """
         if file_path is not None:
-            if err := _validate_path(file_path):
-                return err
-        clones = indexer.detect_clones(file_path=file_path, min_lines=min_lines)
+            _require_valid_path(file_path)
+        clones = indexer.detect_clones(file_path=file_path, min_lines=min_lines,
+                                       should_stop=_cancel_check())
         if not clones:
             scope = file_path if file_path else "the repo"
             return f"No clones found in {scope} (min_lines={min_lines})."
@@ -552,10 +908,9 @@ def create_server(root: str, include: list[str] | None = None,
             file_path: path relative to the repo root
             symbol_name: name of the function/class to find tests for
         """
-        if err := _validate_path(file_path):
-            return err
+        _require_valid_path(file_path)
         if indexer.get_entry(file_path) is None:
-            return f"File not found: {file_path}"
+            raise ToolError(f"File not found: {file_path}")
         tests = indexer.find_tests(file_path, symbol_name)
         if not tests:
             return f"No tests found for '{symbol_name}' in {file_path}."
@@ -569,22 +924,24 @@ def create_server(root: str, include: list[str] | None = None,
 
     # Deliberately NOT gated via _tool(): this is the readiness probe.
     # While startup indexing runs in the background, every other tool
-    # blocks; agents can poll index_status to know when the server is
-    # ready without blocking.
-    @mcp.tool()
+    # wait; agents can poll index_status to know when the server is
+    # ready without waiting.
+    @mcp.tool(annotations=READ_ONLY_TOOL)
     def index_status() -> dict:
         """Report indexing status and graph stats.
 
-        Never blocks: while startup indexing is still running it returns
-        {"status": "indexing"} immediately (all other tools wait for the
-        index). Once it returns {"status": "ready"}, all tools answer
-        without delay.
+        Never waits: while startup indexing is still running it returns
+        {"status": "indexing"} immediately. Other tools wait for the index
+        for a bounded time and then answer with a retry hint of their own,
+        so a slow first index never hangs a request. Once this returns
+        {"status": "ready"}, all tools answer without delay.
         """
         if not ready.is_set():
             return {
                 "graph_exists": False,
                 "status": "indexing",
-                "detail": "startup indexing in progress; other tools block until ready",
+                "detail": ("startup indexing in progress; other tools wait "
+                           "briefly, then ask you to retry"),
             }
         if startup_error:
             return {
@@ -688,6 +1045,7 @@ def create_server(root: str, include: list[str] | None = None,
             diff_scope=diff_scope,
             root=root,
             depth=depth,
+            should_stop=_cancel_check(),
         )
 
     # ── Dataflow & taint analysis ────────────────────────────────────────────
@@ -706,17 +1064,16 @@ def create_server(root: str, include: list[str] | None = None,
         """
         from .graph.dataflow import extract_dataflow, extract_taint_paths, extract_cross_function_taint
 
-        if err := _validate_path(file_path):
-            return {"error": err}
+        _require_valid_path(file_path)
 
         if mode == "cross_taint":
             if indexer.get_entry(file_path) is None:
-                return {"error": f"File not found: {file_path}"}
+                raise ToolError(f"File not found: {file_path}")
             return extract_cross_function_taint(indexer, _norm_rel(file_path), function_name, depth=depth)
 
         entry = indexer.get_entry(file_path)
         if entry is None:
-            return {"error": f"File not found: {file_path}"}
+            raise ToolError(f"File not found: {file_path}")
 
         if mode == "taint":
             result = extract_taint_paths(entry.plugin, entry.source, function_name)
@@ -724,7 +1081,7 @@ def create_server(root: str, include: list[str] | None = None,
             result = extract_dataflow(entry.plugin, entry.source, function_name)
 
         if result is None:
-            return {"error": f"Function '{function_name}' not found in {file_path}"}
+            raise ToolError(f"Function '{function_name}' not found in {file_path}")
         return result
 
     @_tool()
@@ -737,7 +1094,8 @@ def create_server(root: str, include: list[str] | None = None,
         Args:
             top_n: max results to return (default 10)
         """
-        results = graph_queries.find_hot_paths(indexer, top_n=top_n)
+        results = graph_queries.find_hot_paths(indexer, top_n=top_n,
+                                               should_stop=_cancel_check())
         if not results:
             return "No hot paths found (no functions with both callers and complexity)."
         lines = ["Hot path analysis (complexity × call frequency):"]
@@ -762,8 +1120,7 @@ def create_server(root: str, include: list[str] | None = None,
             format: "mermaid" (default, Mermaid.js flowchart) or "list"
         """
         if file_path is not None:
-            if err := _validate_path(file_path):
-                return err
+            _require_valid_path(file_path)
             file_path = _norm_rel(file_path)
         result = graph_queries.get_dependency_graph(file_path=file_path, format=format)
         summary = f"\n\n{result['nodes']} files, {result['edges']} import edges"
@@ -788,8 +1145,7 @@ def create_server(root: str, include: list[str] | None = None,
         from .graph.git_analysis import get_change_coupling as _get_change_coupling
 
         if file_path is not None:
-            if err := _validate_path(file_path):
-                return err
+            _require_valid_path(file_path)
             file_path = _norm_rel(file_path)
 
         if mode == "blame":
@@ -844,8 +1200,7 @@ def create_server(root: str, include: list[str] | None = None,
             symbol_name: optional — scope to a specific symbol name
         """
         if file_path is not None:
-            if err := _validate_path(file_path):
-                return err
+            _require_valid_path(file_path)
             file_path = _norm_rel(file_path)
         results = graph_queries.suggest_docs(indexer, file_path=file_path, symbol_name=symbol_name)
         if not results:
@@ -871,6 +1226,9 @@ def run(root: str, include: list[str] | None = None,
         exclude: list[str] | None = None):
     # background=True: answer the MCP initialize handshake immediately so
     # clients (Claude Desktop allows ~60s) never time out on large repos;
-    # tool calls block until indexing finishes.
+    # tool calls wait for the index, bounded, then ask the caller to retry.
     mcp = create_server(root, include=include, exclude=exclude, background=True)
-    mcp.run()
+    # show_banner=False: FastMCP's ASCII banner is ~1.2KB of stderr on every
+    # start, and stderr is where Claude Desktop keeps the server log we read
+    # protocol-probe lines out of. Legal on stdio, just noise.
+    mcp.run(show_banner=False)

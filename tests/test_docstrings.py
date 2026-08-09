@@ -1,5 +1,6 @@
 """Tests for docstring/doc-comment extraction across all languages."""
 import pytest
+from tests.mcp_compat import tool_fn
 from codetree.languages.python import PythonPlugin
 from codetree.languages.javascript import JavaScriptPlugin
 from codetree.languages.typescript import TypeScriptPlugin
@@ -575,7 +576,7 @@ class Calculator:
         return 1
 ''')
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_file_skeleton@"].fn
+    fn = tool_fn(mcp, "get_file_skeleton")
     output = fn(file_path="calc.py")
     assert "A simple calculator." in output
     assert "Add two numbers." in output
@@ -584,7 +585,7 @@ class Calculator:
 def test_skeleton_no_doc_no_extra_line(tmp_path):
     (tmp_path / "bare.py").write_text("def bare(): pass\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_file_skeleton@"].fn
+    fn = tool_fn(mcp, "get_file_skeleton")
     output = fn(file_path="bare.py")
     assert '""' not in output
 
@@ -592,7 +593,7 @@ def test_skeleton_no_doc_no_extra_line(tmp_path):
 def test_skeleton_shows_go_doc(tmp_path):
     (tmp_path / "main.go").write_text("package main\n\n// NewServer creates a server.\nfunc NewServer() {}\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_file_skeleton@"].fn
+    fn = tool_fn(mcp, "get_file_skeleton")
     output = fn(file_path="main.go")
     assert "NewServer creates a server." in output
 
@@ -600,6 +601,6 @@ def test_skeleton_shows_go_doc(tmp_path):
 def test_skeleton_shows_java_doc(tmp_path):
     (tmp_path / "Calc.java").write_text("/** A calculator. */\npublic class Calculator {}\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_file_skeleton@"].fn
+    fn = tool_fn(mcp, "get_file_skeleton")
     output = fn(file_path="Calc.java")
     assert "A calculator." in output

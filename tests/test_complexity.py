@@ -1,6 +1,7 @@
 """Tests for cyclomatic complexity metrics."""
 import pytest
 from codetree.languages.python import PythonPlugin
+from fastmcp.exceptions import ToolError
 
 PY = PythonPlugin()
 
@@ -359,8 +360,7 @@ class Foo {
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    return mcp.local_provider._components[f"tool:{name}@"].fn
+from tests.mcp_compat import tool_fn as _tool
 
 
 class TestGetComplexityTool:
@@ -389,14 +389,14 @@ def calculate(x, items):
     def test_function_not_found(self, tmp_path):
         (tmp_path / "calc.py").write_text("def foo(): pass\n")
         fn = _tool(create_server(str(tmp_path)), "get_complexity")
-        result = fn(file_path="calc.py", function_name="nonexistent")
-        assert "not found" in result.lower()
+        with pytest.raises(ToolError, match="not found"):
+            fn(file_path="calc.py", function_name="nonexistent")
 
     def test_file_not_found(self, tmp_path):
         (tmp_path / "x.py").write_text("x = 1\n")
         fn = _tool(create_server(str(tmp_path)), "get_complexity")
-        result = fn(file_path="ghost.py", function_name="foo")
-        assert "not found" in result.lower()
+        with pytest.raises(ToolError, match="not found"):
+            fn(file_path="ghost.py", function_name="foo")
 
     def test_breakdown_in_output(self, tmp_path):
         (tmp_path / "calc.py").write_text("""\

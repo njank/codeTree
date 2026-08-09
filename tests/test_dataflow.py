@@ -1,14 +1,15 @@
 import pytest
-import tempfile
 from pathlib import Path
 from codetree.indexer import Indexer
 from codetree.graph.dataflow import extract_dataflow, extract_taint_paths, extract_cross_function_taint
 from codetree.server import create_server
+from tests.temp_repo import temp_repo
+from fastmcp.exceptions import ToolError
 
 
 @pytest.fixture
 def py_indexer():
-    with tempfile.TemporaryDirectory() as tmp:
+    with temp_repo() as tmp:
         p = Path(tmp)
         (p / "app.py").write_text(
             'def process(request):\n'
@@ -103,7 +104,7 @@ class TestTaintPaths:
 
 @pytest.fixture
 def cross_file_repo():
-    with tempfile.TemporaryDirectory() as tmp:
+    with temp_repo() as tmp:
         p = Path(tmp)
         (p / "handler.py").write_text(
             'def handle_request(request):\n'
@@ -177,8 +178,7 @@ class TestCrossFunctionTaint:
 
 # ─── Cross-function taint MCP tool ─────────────────────────────────────────
 
-def _tool(mcp, name):
-    return mcp.local_provider._components[f"tool:{name}@"].fn
+from tests.mcp_compat import tool_fn as _tool
 
 
 class TestCrossFunctionTaintTool:
@@ -199,5 +199,5 @@ class TestCrossFunctionTaintTool:
         (tmp_path / "x.py").write_text("x = 1\n")
         mcp = create_server(str(tmp_path))
         fn = _tool(mcp, "analyze_dataflow")
-        result = fn(file_path="nope.py", function_name="foo", mode="cross_taint")
-        assert "error" in result
+        with pytest.raises(ToolError, match="not found"):
+            fn(file_path="nope.py", function_name="foo", mode="cross_taint")

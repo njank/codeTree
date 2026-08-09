@@ -1,5 +1,6 @@
 """Tests for syntax error detection across all languages."""
 import pytest
+from tests.mcp_compat import tool_fn
 from codetree.languages.python import PythonPlugin
 from codetree.languages.javascript import JavaScriptPlugin
 from codetree.languages.typescript import TypeScriptPlugin
@@ -136,7 +137,7 @@ def test_indexer_sets_has_errors_false(tmp_path):
 def test_skeleton_warns_on_syntax_error(tmp_path):
     (tmp_path / "broken.py").write_text("def foo(:\n    pass\n\ndef bar():\n    return 1\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_file_skeleton@"].fn
+    fn = tool_fn(mcp, "get_file_skeleton")
     output = fn(file_path="broken.py")
     assert "syntax error" in output.lower()
     # bar should still appear in the skeleton despite the error
@@ -146,7 +147,7 @@ def test_skeleton_warns_on_syntax_error(tmp_path):
 def test_skeleton_no_warning_on_clean(tmp_path):
     (tmp_path / "clean.py").write_text("def foo(): pass\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_file_skeleton@"].fn
+    fn = tool_fn(mcp, "get_file_skeleton")
     output = fn(file_path="clean.py")
     assert "syntax error" not in output.lower()
 
@@ -155,7 +156,7 @@ def test_skeleton_warning_with_js(tmp_path):
     # Use a mild syntax error that still allows bar to be parsed
     (tmp_path / "broken.js").write_text("function foo() { return ; ; ; }\nvar = ;\nfunction bar() {}\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_file_skeleton@"].fn
+    fn = tool_fn(mcp, "get_file_skeleton")
     output = fn(file_path="broken.js")
     assert "syntax error" in output.lower()
     assert "bar" in output

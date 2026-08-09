@@ -4,8 +4,8 @@ from codetree.indexer import Indexer
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    return mcp.local_provider._components[f"tool:{name}@"].fn
+from tests.mcp_compat import tool_fn as _tool
+from fastmcp.exceptions import ToolError
 
 
 # ─── Call graph infrastructure ────────────────────────────────────────────────
@@ -161,8 +161,8 @@ class TestGetBlastRadiusTool:
     def test_file_not_found(self, tmp_path):
         (tmp_path / "x.py").write_text("x = 1\n")
         fn = _tool(create_server(str(tmp_path)), "get_blast_radius")
-        result = fn(file_path="ghost.py", symbol_name="foo")
-        assert "not found" in result.lower()
+        with pytest.raises(ToolError, match="not found"):
+            fn(file_path="ghost.py", symbol_name="foo")
 
     def test_summary_line(self, tmp_path):
         (tmp_path / "core.py").write_text("def base(): return 1\n")

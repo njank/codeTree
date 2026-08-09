@@ -1,18 +1,15 @@
 import pytest
-import tempfile
 from pathlib import Path
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    key = f"tool:{name}@"
-    tool = mcp.local_provider._components.get(key)
-    return tool.fn
+from tests.mcp_compat import tool_fn as _tool
+from tests.temp_repo import temp_repo
 
 
 @pytest.fixture
 def mcp_with_graph():
-    with tempfile.TemporaryDirectory() as tmp:
+    with temp_repo() as tmp:
         p = Path(tmp)
         (p / "calc.py").write_text(
             'class Calculator:\n'

@@ -1,11 +1,11 @@
 """Tests for test discovery."""
 import pytest
+from fastmcp.exceptions import ToolError
 from codetree.indexer import Indexer
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    return mcp.local_provider._components[f"tool:{name}@"].fn
+from tests.mcp_compat import tool_fn as _tool
 
 
 # ─── Test discovery (indexer) ────────────────────────────────────────────────
@@ -129,5 +129,5 @@ class TestFindTestsTool:
     def test_file_not_found(self, tmp_path):
         (tmp_path / "x.py").write_text("x = 1\n")
         fn = _tool(create_server(str(tmp_path)), "find_tests")
-        result = fn(file_path="ghost.py", symbol_name="foo")
-        assert "not found" in result.lower()
+        with pytest.raises(ToolError, match="not found"):
+            fn(file_path="ghost.py", symbol_name="foo")

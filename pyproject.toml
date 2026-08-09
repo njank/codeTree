@@ -1,6 +1,6 @@
 [project]
 name = "mcp-server-codetree"
-version = "0.2.0"
+dynamic = ["version"]
 description = "MCP server with 23 tools for structured code understanding via tree-sitter"
 readme = "README.md"
 license = "MIT"
@@ -38,7 +38,12 @@ dependencies = [
     "tree-sitter-cpp>=0.23.0",
     "tree-sitter-ruby>=0.23.0",
     "tree-sitter-kotlin>=0.23.0",
-    "fastmcp>=2.0.0",
+    # FastMCP 4 implements MCP spec 2026-07-28 (via MCP Python SDK v2) and
+    # still answers 2025-era initialize clients (Claude Desktop) on stdio.
+    # The pre-release specifier lets pip resolve the 4.0 beta without --pre;
+    # tighten to >=4,<5 once 4.0 stable ships. Rollback if the beta
+    # misbehaves: pip install fastmcp==3.4.6 (code runs on both).
+    "fastmcp>=4.0.0b1,<5",
 ]
 
 # Oracle PL/SQL support is optional: tree-sitter-plsql is not on PyPI.
@@ -60,6 +65,12 @@ Changelog = "https://github.com/ThinkyMiner/codeTree/releases"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+# Single source of truth for the version: src/codetree/__init__.py.
+# The server reports it in serverInfo, so a second copy here would drift
+# (it already had: __init__ said 0.1.0 while this file said 0.2.0).
+[tool.hatch.version]
+path = "src/codetree/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/codetree"]

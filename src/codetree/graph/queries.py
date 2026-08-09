@@ -1,6 +1,7 @@
 from pathlib import Path
 from .store import GraphStore
 from .models import SymbolNode
+from ..cancellation import CancelledWork
 
 
 class GraphQueries:
@@ -202,7 +203,7 @@ class GraphQueries:
     def change_impact(self, symbol_query: str | None = None,
                       diff_scope: str | None = None,
                       root: str | None = None, depth: int = 3,
-                      min_weight: float = 0.0) -> dict:
+                      min_weight: float = 0.0, should_stop=None) -> dict:
         """Analyze impact of a change — by explicit symbol or git diff."""
         changed_qns = []
 
@@ -221,8 +222,9 @@ class GraphQueries:
         affected_tests = []
         visited = set(changed_qns)
         queue = [(qn, 0) for qn in changed_qns]
-
         while queue:
+            if should_stop is not None and should_stop():
+                raise CancelledWork("change_impact cancelled")
             current_qn, current_depth = queue.pop(0)
             if current_depth >= depth:
                 continue
@@ -307,7 +309,8 @@ class GraphQueries:
             changed_qns.extend(s.qualified_name for s in syms if not s.is_test)
         return changed_qns
 
-    def find_hot_paths(self, indexer, top_n: int = 10) -> list[dict]:
+    def find_hot_paths(self, indexer, top_n: int = 10,
+                       should_stop=None) -> list[dict]:
         """Find high-leverage optimization targets: complexity x inbound call count.
 
         Args:
@@ -328,6 +331,8 @@ class GraphQueries:
 
         results = []
         for qn, name, kind, file_path, start_line in candidates:
+            if should_stop is not None and should_stop():
+                raise CancelledWork("find_hot_paths cancelled")
             # Count inbound CALLS edges
             inbound = self._store.edges_to(qn, edge_type="CALLS")
             call_count = len(inbound)

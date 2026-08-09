@@ -153,22 +153,17 @@ def test_skips_venv(self, tmp_path):
     idx.build()
     assert not any(".venv" in k for k in idx._index)
 
-# Mock MCP tool access
-def _tool(mcp, name):
-    key = f"tool:{name}@"
-    tool = mcp.local_provider._components.get(key)
-    if tool is None:
-        raise KeyError(f"Tool '{name}' not registered...")
-    return tool.fn
+# MCP tool access (version-tolerant helper)
+from tests.mcp_compat import tool_fn
 
 def test_finds_class(self, sample_repo):
-    fn = _tool(create_server(str(sample_repo)), "get_file_skeleton")
+    fn = tool_fn(create_server(str(sample_repo)), "get_file_skeleton")
     assert "Calculator" in fn(file_path="calculator.py")
 ```
 
 **What to Mock:**
 - File systems: use `tmp_path` and write test files
-- MCP tools: access via `_tool()` helper from `mcp.local_provider._components`
+- MCP tools: access via `tool_fn()` / `tool_fns()` from `tests/mcp_compat.py` (public FastMCP API first, private registry fallback)
 - Plugin instances: import directly and instantiate (no mocking needed)
 - External services: not applicable in this codebase
 

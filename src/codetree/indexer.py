@@ -15,6 +15,7 @@ def _norm_rel(path: str | Path) -> str:
 from dataclasses import dataclass
 from .languages.base import LanguagePlugin
 from .registry import get_plugin
+from .cancellation import CancelledWork
 
 
 @dataclass
@@ -613,7 +614,8 @@ class Indexer:
         results.sort(key=lambda x: (-x["confidence"], x["file"], x["line"]))
         return results
 
-    def detect_clones(self, file_path: str | None = None, min_lines: int = 5) -> list[dict]:
+    def detect_clones(self, file_path: str | None = None, min_lines: int = 5,
+                      should_stop=None) -> list[dict]:
         """Find duplicate/near-duplicate functions across the repo.
 
         Uses AST normalization to detect Type 1 (exact) and Type 2 (renamed) clones.
@@ -621,6 +623,9 @@ class Indexer:
         Args:
             file_path: if given, find clones of functions in this file.
             min_lines: minimum line count for a function to be considered.
+            should_stop: optional zero-arg predicate checked once per file.
+                Raises CancelledWork when it returns True, so a cancelled
+                request stops burning CPU instead of running to completion.
         Returns:
             list of clone groups, each with "hash", "line_count", "functions".
         """
@@ -629,6 +634,8 @@ class Indexer:
         function_hashes: dict[str, list[dict]] = {}
 
         for rel_path, entry in self._index.items():
+            if should_stop is not None and should_stop():
+                raise CancelledWork("detect_clones cancelled")
             for item in entry.skeleton:
                 if item["type"] not in ("function", "method"):
                     continue

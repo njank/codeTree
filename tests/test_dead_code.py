@@ -1,6 +1,7 @@
 """Tests for dead code detection."""
 import pytest
 from codetree.indexer import Indexer
+from fastmcp.exceptions import ToolError
 
 
 # ─── Definition index ────────────────────────────────────────────────────────
@@ -47,8 +48,7 @@ class TestDefinitionIndex:
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    return mcp.local_provider._components[f"tool:{name}@"].fn
+from tests.mcp_compat import tool_fn as _tool
 
 
 # ─── Dead code detection (indexer) ───────────────────────────────────────────
@@ -209,5 +209,5 @@ class TestFindDeadCodeTool:
     def test_file_not_found(self, tmp_path):
         mcp = create_server(str(tmp_path))
         fn = _tool(mcp, "find_dead_code")
-        result = fn(file_path="nonexistent.py")
-        assert "File not found" in result
+        with pytest.raises(ToolError, match="File not found"):
+            fn(file_path="nonexistent.py")

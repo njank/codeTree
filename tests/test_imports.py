@@ -1,5 +1,7 @@
 """Tests for import/use statement extraction across all languages."""
 import pytest
+from fastmcp.exceptions import ToolError
+from tests.mcp_compat import tool_fn
 from codetree.languages.python import PythonPlugin
 from codetree.languages.javascript import JavaScriptPlugin
 from codetree.languages.typescript import TypeScriptPlugin
@@ -314,7 +316,7 @@ def test_ruby_imports_empty():
 def test_get_imports_tool_python(tmp_path):
     (tmp_path / "calc.py").write_text("import os\nfrom math import sqrt\n\ndef calc(): pass\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_imports@"].fn
+    fn = tool_fn(mcp, "get_imports")
     output = fn(file_path="calc.py")
     assert "import os" in output
     assert "from math import sqrt" in output
@@ -324,7 +326,7 @@ def test_get_imports_tool_python(tmp_path):
 def test_get_imports_tool_js(tmp_path):
     (tmp_path / "app.js").write_text("import { foo } from './foo';\nfunction bar() {}\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_imports@"].fn
+    fn = tool_fn(mcp, "get_imports")
     output = fn(file_path="app.js")
     assert "import { foo }" in output
 
@@ -332,7 +334,7 @@ def test_get_imports_tool_js(tmp_path):
 def test_get_imports_tool_go(tmp_path):
     (tmp_path / "main.go").write_text('package main\n\nimport "fmt"\n\nfunc main() {}\n')
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_imports@"].fn
+    fn = tool_fn(mcp, "get_imports")
     output = fn(file_path="main.go")
     assert '"fmt"' in output
 
@@ -340,7 +342,7 @@ def test_get_imports_tool_go(tmp_path):
 def test_get_imports_tool_rust(tmp_path):
     (tmp_path / "lib.rs").write_text("use std::io;\n\nfn main() {}\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_imports@"].fn
+    fn = tool_fn(mcp, "get_imports")
     output = fn(file_path="lib.rs")
     assert "std::io" in output
 
@@ -348,7 +350,7 @@ def test_get_imports_tool_rust(tmp_path):
 def test_get_imports_tool_java(tmp_path):
     (tmp_path / "Main.java").write_text("import java.util.List;\n\npublic class Main {}\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_imports@"].fn
+    fn = tool_fn(mcp, "get_imports")
     output = fn(file_path="Main.java")
     assert "java.util.List" in output
 
@@ -356,7 +358,7 @@ def test_get_imports_tool_java(tmp_path):
 def test_get_imports_no_imports(tmp_path):
     (tmp_path / "empty.py").write_text("def foo(): pass\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_imports@"].fn
+    fn = tool_fn(mcp, "get_imports")
     output = fn(file_path="empty.py")
     assert "No imports" in output
 
@@ -364,15 +366,15 @@ def test_get_imports_no_imports(tmp_path):
 def test_get_imports_unknown_file(tmp_path):
     (tmp_path / "x.py").write_text("x = 1\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_imports@"].fn
-    output = fn(file_path="nope.py")
-    assert "not found" in output.lower()
+    fn = tool_fn(mcp, "get_imports")
+    with pytest.raises(ToolError, match="not found"):
+        fn(file_path="nope.py")
 
 
 def test_get_imports_line_numbers(tmp_path):
     (tmp_path / "calc.py").write_text("import os\nfrom math import sqrt\n")
     mcp = create_server(str(tmp_path))
-    fn = mcp.local_provider._components["tool:get_imports@"].fn
+    fn = tool_fn(mcp, "get_imports")
     output = fn(file_path="calc.py")
     assert "  1: import os" in output
     assert "  2: from math import sqrt" in output

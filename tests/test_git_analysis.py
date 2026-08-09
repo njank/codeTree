@@ -2,24 +2,30 @@
 
 import pytest
 import subprocess
-import tempfile
 from pathlib import Path
 from codetree.graph.git_analysis import get_blame, get_churn, get_change_coupling
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    return mcp.local_provider._components[f"tool:{name}@"].fn
+from tests.mcp_compat import tool_fn as _tool
+from tests.temp_repo import temp_repo
 
 
 def _git(cmd, cwd):
-    subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=10, check=True)
+    result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=10)
+    if result.returncode != 0:
+        # surface git's actual complaint instead of a bare exit code
+        raise RuntimeError(
+            f"{' '.join(cmd)} failed ({result.returncode}) in {cwd}\n"
+            f"stdout: {result.stdout.strip()!r}\n"
+            f"stderr: {result.stderr.strip()!r}"
+        )
 
 
 @pytest.fixture
 def git_repo():
     """Create a git repo with multiple commits for history analysis."""
-    with tempfile.TemporaryDirectory() as tmp:
+    with temp_repo() as tmp:
         p = Path(tmp)
 
         _git(["git", "init", "-q"], str(p))

@@ -1,5 +1,4 @@
 import pytest
-import tempfile
 from pathlib import Path
 from codetree.graph.store import GraphStore
 from codetree.graph.builder import GraphBuilder
@@ -8,13 +7,13 @@ from codetree.indexer import Indexer
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    return mcp.local_provider._components[f"tool:{name}@"].fn
+from tests.mcp_compat import tool_fn as _tool
+from tests.temp_repo import temp_repo
 
 
 @pytest.fixture
 def built_graph():
-    with tempfile.TemporaryDirectory() as tmp:
+    with temp_repo() as tmp:
         p = Path(tmp)
         (p / "calc.py").write_text(
             'class Calculator:\n'
@@ -239,7 +238,7 @@ class TestDependencyGraph:
             assert "main.py" in content
 
     def test_no_imports_returns_message(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temp_repo() as tmp:
             p = Path(tmp)
             (p / "a.py").write_text("def foo(): pass\n")
             store = GraphStore(str(p))

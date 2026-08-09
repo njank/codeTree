@@ -5,8 +5,7 @@ from codetree.languages.python import PythonPlugin
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    return mcp.local_provider._components[f"tool:{name}@"].fn
+from tests.mcp_compat import tool_fn as _tool
 
 
 PY = PythonPlugin()

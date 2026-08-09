@@ -1,17 +1,16 @@
 import pytest
-import tempfile
 from pathlib import Path
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    key = f"tool:{name}@"
-    return mcp.local_provider._components.get(key).fn
+from tests.mcp_compat import tool_fn as _tool
+from tests.temp_repo import temp_repo
+from fastmcp.exceptions import ToolError
 
 
 @pytest.fixture
 def mcp_with_dataflow():
-    with tempfile.TemporaryDirectory() as tmp:
+    with temp_repo() as tmp:
         p = Path(tmp)
         (p / "app.py").write_text(
             'def process(request):\n'
@@ -44,8 +43,8 @@ class TestAnalyzeDataflowFlow:
 
     def test_file_not_found(self, mcp_with_dataflow):
         fn = _tool(mcp_with_dataflow, "analyze_dataflow")
-        result = fn(file_path="nope.py", function_name="foo", mode="flow")
-        assert "error" in result
+        with pytest.raises(ToolError, match="not found"):
+            fn(file_path="nope.py", function_name="foo", mode="flow")
 
     def test_default_mode_is_flow(self, mcp_with_dataflow):
         fn = _tool(mcp_with_dataflow, "analyze_dataflow")
@@ -69,5 +68,5 @@ class TestAnalyzeDataflowTaint:
 
     def test_file_not_found(self, mcp_with_dataflow):
         fn = _tool(mcp_with_dataflow, "analyze_dataflow")
-        result = fn(file_path="nope.py", function_name="foo", mode="taint")
-        assert "error" in result
+        with pytest.raises(ToolError, match="not found"):
+            fn(file_path="nope.py", function_name="foo", mode="taint")

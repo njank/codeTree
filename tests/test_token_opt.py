@@ -3,8 +3,8 @@ import pytest
 from codetree.server import create_server
 
 
-def _tool(mcp, name):
-    return mcp.local_provider._components[f"tool:{name}@"].fn
+from tests.mcp_compat import tool_fn as _tool
+from fastmcp.exceptions import ToolError
 
 
 # ─── Compact skeleton ────────────────────────────────────────────────────────
@@ -64,8 +64,8 @@ class TestCompactSkeleton:
 
     def test_compact_file_not_found(self, sample_repo):
         fn = _tool(create_server(str(sample_repo)), "get_file_skeleton")
-        result = fn(file_path="nonexistent.py", format="compact")
-        assert "not found" in result.lower() or "empty" in result.lower()
+        with pytest.raises(ToolError, match="not found|empty"):
+            fn(file_path="nonexistent.py", format="compact")
 
 
 class TestCompactSkeletons:
