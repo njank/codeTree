@@ -15,7 +15,7 @@ import re
 from tree_sitter import Language, Parser, Query
 import tree_sitter_plsql as tsplsql
 
-from .base import LanguagePlugin, _clean_doc, _matches
+from .base import LanguagePlugin, _clean_doc, _matches, _query
 
 _LANGUAGE = Language(tsplsql.language())
 _PARSER = Parser(_LANGUAGE)
@@ -305,7 +305,9 @@ class PlsqlPlugin(LanguagePlugin):
     def extract_symbol_usages(self, source: bytes, name: str) -> list[dict]:
         tree = _parse(source)
         escaped = re.escape(name)
-        q = Query(_LANGUAGE, f'((identifier) @id (#match? @id "(?i)^{escaped}$"))')
+        # Memoized (upstream's base._query): this pattern interpolates a name,
+        # so it compiled afresh on every call.
+        q = _query(_LANGUAGE, f'((identifier) @id (#match? @id "(?i)^{escaped}$"))')
         out = []
         for _, m in _matches(q, tree.root_node):
             n = m["id"]

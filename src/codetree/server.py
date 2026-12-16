@@ -8,8 +8,8 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
 from pathlib import Path
 from . import __version__
-from .indexer import Indexer, _norm_rel
-from .cache import Cache
+from .index_state import IndexState
+from .indexer import _norm_rel
 from .cancellation import CANCELLED_REQUESTS, CancelledWork
 
 
@@ -27,9 +27,10 @@ fetches a single definition's source.
 Every file_path argument is relative to the repo root and uses forward \
 slashes. Every tool is read-only: nothing here modifies the repository.
 
-On a cold start the index may still be building. Tools then answer "still \
-indexing" with retry: true rather than failing. That is not an error: call \
-index_status and retry once it reports ready.\
+On a cold start the index may still be building. Tools then say "still \
+building" (dict results carry retry: true) rather than failing. That is not \
+an error: call index_status for progress and retry once it reports ready. \
+Single-file tools such as get_file_skeleton answer during indexing.\
 """
 """Server usage guidance, sent in server/discover and the legacy initialize
 result. Clients may put this in the model's system prompt, so it has to earn
@@ -150,17 +151,6 @@ def _cancel_check():
         return lambda: False
     return lambda: CANCELLED_REQUESTS.is_cancelled(request_id)
 
-
-READY_TIMEOUT_S = 20.0
-"""How long a gated tool waits for startup indexing before answering with a
-retry hint instead of holding the client's request open.
-
-The modern era removed the handshake, so a client's first message can be
-`tools/call` while background indexing is still running. An unbounded wait
-also pins an anyio worker thread, and there are only 40: measured, 40 calls
-blocked on indexing starve even `index_status`, the one tool documented as
-never blocking. Module level so tests can shorten it.
-"""
 
 CATALOG_CACHE_TTL_S = 3600
 """Freshness hint (SEP-2549) for our cacheable list results, in seconds.
@@ -314,6 +304,16 @@ class _ProtocolProbe(Middleware):
 def create_server(root: str, include: list[str] | None = None,
                   exclude: list[str] | None = None,
                   background: bool = False) -> FastMCP:
+    """Create the codetree MCP server for the repository at root.
+
+    Args:
+        root: repository root
+        include: only index files under these folders (relative to root)
+        exclude: skip files matching these glob patterns
+        background: index in a background thread so the server can answer the
+            MCP handshake immediately (used by `codetree`). When False (default,
+            used by tests and embedding), indexing completes before returning.
+    """
     mcp = FastMCP("codetree", version=__version__, instructions=INSTRUCTIONS,
                   cache_ttl=CATALOG_CACHE_TTL_S, cache_scope="public")
     try:
@@ -322,7 +322,6 @@ def create_server(root: str, include: list[str] | None = None,
     except Exception as exc:  # observational only - never block startup
         _log(f"protocol probe not installed: {exc}")
     root_path = Path(root)
-    _t_start = time.perf_counter()
     _log(f"starting: root={root}"
          + (f" include={include}" if include else "")
          + (f" exclude={exclude}" if exclude else ""))
@@ -358,160 +357,68 @@ def create_server(root: str, include: list[str] | None = None,
         except ValueError:
             return f"Error: path '{file_path}' is outside the repo root — access denied"
 
-    # ── Startup state ─────────────────────────────────────────────────────
-    # In background mode the MCP handshake is answered immediately while
-    # indexing runs in a worker thread; every tool call waits on `ready`
-    # via _ensure_ready() before touching indexer/graph state, bounded by
-    # READY_TIMEOUT_S so a call that arrives mid-index answers with a retry
-    # hint instead of holding the client's request open.
-    indexer: Indexer | None = None
-    graph_store = None
-    graph_queries = None
-    startup_error: str | None = None
-    ready = threading.Event()
-
-    def _startup():
-        nonlocal indexer, graph_store, graph_queries, startup_error
-        try:
-            # Load cache
-            cache = Cache(root)
-            cache.load()
-
-            # Build index, skipping unchanged files
-            cached_mtimes = {
-                k: v["mtime"] for k, v in (cache._data or {}).items()
-            }
-            indexer = Indexer(root, include=include, exclude=exclude)
-            indexer.build(cached_mtimes=cached_mtimes)
-            _log(f"indexed {len(indexer._index)} changed files "
-                 f"in {time.perf_counter() - _t_start:.1f}s, building graph...")
-
-            # Inject cached entries for unchanged files (skip ignored dirs)
-            indexed = {str(f.relative_to(root_path)) for f in indexer.files}
-            for rel_path, entry_data in (cache._data or {}).items():
-                if indexer._should_skip(Path(rel_path)):
-                    continue
-                if not indexer._included(rel_path) or indexer._excluded(rel_path):
-                    continue
-                if rel_path not in indexed:
-                    py_file = root_path / rel_path
-                    if py_file.exists():
-                        mtime = py_file.stat().st_mtime
-                        if cache.is_valid(rel_path, mtime):
-                            indexer.inject_cached(
-                                rel_path=rel_path,
-                                py_file=py_file,
-                                source=py_file.read_bytes(),
-                                skeleton=entry_data.get("skeleton", []),
-                                mtime=mtime,
-                            )
-
-            # Rebuild definition index once after all injections (DATA-01, DATA-02, DATA-03 fix)
-            indexer._rebuild_definitions()
-
-            # Save updated cache
-            for rel_path, file_entry in indexer._index.items():
-                cache.set(rel_path, {
-                    "mtime": file_entry.mtime,
-                    "skeleton": file_entry.skeleton,
-                })
-            cache.save()
-
-            # Build persistent graph
-            from .graph.store import GraphStore
-            from .graph.builder import GraphBuilder
-            from .graph.queries import GraphQueries
-
-            graph_store = GraphStore(root)
-            graph_store.open()
-            _register_store(root, graph_store)
-            graph_builder = GraphBuilder(root, graph_store)
-            _stats = graph_builder.build(indexer=indexer)
-            graph_queries = GraphQueries(graph_store)
-            _log(f"ready in {time.perf_counter() - _t_start:.1f}s: "
-                 f"{len(indexer._index)} files, "
-                 f"{_stats.get('files_indexed', 0)} reindexed / "
-                 f"{_stats.get('files_skipped', 0)} unchanged, "
-                 f"{_stats.get('symbols_created', 0)} symbols, "
-                 f"{_stats.get('edges_created', 0)} edges")
-        except Exception as e:
-            startup_error = f"{type(e).__name__}: {e}"
-            _log(f"startup FAILED: {startup_error}")
-            if not background:
-                raise  # synchronous callers get the original exception
-        finally:
-            ready.set()
-
+    # Index + graph lifecycle. In background mode tools wait (bounded, see
+    # index_state.WAIT_TIMEOUT) for the data they need instead of blocking
+    # server startup. The store goes into the module registry rather than a
+    # per-server atexit: close_all_stores() closes it deterministically, which
+    # Windows needs before it can delete a temp repo, and a single atexit hook
+    # covers every server instead of leaking one callback per create_server().
+    state = IndexState(root, include=include, exclude=exclude, log=_log)
+    _register_store(root, state.graph_store)
     if background:
-        threading.Thread(target=_startup, name="codetree-startup", daemon=True).start()
+        state.start_background()
         _log("MCP handshake available; indexing continues in background")
     else:
-        _startup()
+        state.build(raise_errors=True)
+    mcp._codetree_state = state
+    graph_queries = state.graph_queries
 
-    def _still_indexing() -> dict:
-        """Retry signal for a call that arrived while indexing is running."""
-        elapsed = time.perf_counter() - _t_start
-        files = len(indexer._index) if indexer is not None else 0
-        return {
-            "status": "indexing",
-            "retry": True,
-            "detail": (
-                f"codetree is still indexing this repository "
-                f"({elapsed:.0f}s elapsed, {files} files so far). This is not "
-                f"an error: call index_status to check progress, then retry."
-            ),
-        }
+    def _not_ready(need: str = "index") -> str:
+        """Why a string tool cannot answer yet, or why it never will."""
+        return state.not_ready_message(need)
 
-    def _ensure_ready() -> dict | None:
-        """Wait for background indexing, bounded by READY_TIMEOUT_S.
+    def _not_ready_dict(need: str = "index") -> dict:
+        """The same for dict-returning tools, keeping two cases apart.
 
-        Returns None once the index is usable, otherwise a dict saying why
-        not: `error` for a failed startup, `status`/`retry`/`detail` for
-        indexing that is still running.
+        A failed build keeps an `error` key. A build still running does not:
+        to an agent an `error` key reads as "the server failed", which is what
+        a slow first index would otherwise tell it. It gets the current phase
+        and `retry: True` instead.
         """
-        if not ready.is_set():
-            _log("tool call waiting for indexing to finish...")
-            if not ready.wait(READY_TIMEOUT_S):
-                _log(f"tool call gave up after {READY_TIMEOUT_S}s; "
-                     f"answering with a retry hint")
-                return _still_indexing()
-        if startup_error:
-            return {"error": f"codetree startup failed: {startup_error}"}
-        return None
+        message = state.not_ready_message(need)
+        if state.error:
+            return {"error": message}
+        return {"status": state.phase, "retry": True, "detail": message}
 
     def _tool(*d_args, **d_kwargs):
-        """Drop-in for mcp.tool() that gates calls on startup completion.
+        """Drop-in for mcp.tool() that adds the fork's cross-cutting behaviour.
 
-        Also defaults the read-only annotations. Every codeTree tool reads
-        and never writes, so declaring it once here beats repeating it on
-        23 decorators; a caller can still pass `annotations=` to override.
-        Clients use these to decide what needs a human in the loop, which
-        matters more now that a sessionless client can call a tool as its
-        very first message.
+        Defaults the read-only annotations: every codeTree tool reads and never
+        writes, so declaring it once here beats repeating it on 23 decorators;
+        a caller can still pass `annotations=` to override.
+
+        Turns CancelledWork into a quiet return. A cancelled request is never
+        answered, so the client is not told; returning rather than propagating
+        keeps a traceback out of the server log.
+
+        Readiness is not gated here: each tool asks IndexState for exactly the
+        data it needs (one file, the full index, or the graph).
         """
         d_kwargs.setdefault("annotations", READ_ONLY_TOOL)
         decorator = mcp.tool(*d_args, **d_kwargs)
 
         def decorate(fn):
             @functools.wraps(fn)
-            def gated(*args, **kwargs):
-                blocked = _ensure_ready()
-                if blocked is not None:
-                    if fn.__annotations__.get("return") is dict:
-                        return blocked
-                    return blocked.get("error") or blocked["detail"]
+            def guarded(*args, **kwargs):
                 try:
                     return fn(*args, **kwargs)
                 except CancelledWork as stopped:
-                    # The client is never told: a cancelled request is not
-                    # answered. Returning rather than propagating keeps a
-                    # traceback out of the server log.
                     _log(f"stopped cancelled work: {stopped}")
                     message = f"Cancelled: {stopped}"
                     if fn.__annotations__.get("return") is dict:
                         return {"status": "cancelled", "detail": message}
                     return message
-            return decorator(gated)
+            return decorator(guarded)
         return decorate
 
     # ── Skeleton formatting helpers ──────────────────────────────────────────
@@ -576,6 +483,9 @@ def create_server(root: str, include: list[str] | None = None,
             format: "full" (default, verbose, includes syntax warnings) or "compact" (abbreviated, fewer tokens, no syntax warnings)
         """
         _require_valid_path(file_path)
+        indexer = state.indexer_for_files([file_path])
+        if indexer is None:
+            return _not_ready()
         skeleton = indexer.get_skeleton(file_path)
         if not skeleton:
             raise ToolError(f"File not found or empty: {file_path}")
@@ -593,6 +503,9 @@ def create_server(root: str, include: list[str] | None = None,
             symbol_name: name of the function or class to retrieve
         """
         _require_valid_path(file_path)
+        indexer = state.indexer_for_files([file_path])
+        if indexer is None:
+            return _not_ready()
         result = indexer.get_symbol(file_path, symbol_name)
         if result is None:
             raise ToolError(f"Symbol '{symbol_name}' not found in {file_path}")
@@ -607,6 +520,9 @@ def create_server(root: str, include: list[str] | None = None,
             symbol_name: name of the symbol to search for; results include
                 file paths relative to the repo root (e.g., "src/main.py")
         """
+        indexer = state.wait_for_index()
+        if indexer is None:
+            return _not_ready()
         refs = indexer.find_references(symbol_name)
         if not refs:
             return f"No references found for '{symbol_name}'"
@@ -628,6 +544,9 @@ def create_server(root: str, include: list[str] | None = None,
             find_references(symbol_name) to find where they are defined.
         """
         _require_valid_path(file_path)
+        indexer = state.wait_for_index()
+        if indexer is None:
+            return _not_ready()
         graph = indexer.get_call_graph(file_path, function_name)
         lines = [f"Call graph for '{function_name}':"]
 
@@ -655,6 +574,9 @@ def create_server(root: str, include: list[str] | None = None,
             file_path: path relative to the repo root (e.g., "src/main.py" or "calculator.py")
         """
         _require_valid_path(file_path)
+        indexer = state.indexer_for_files([file_path])
+        if indexer is None:
+            return _not_ready()
         entry = indexer.get_entry(file_path)
         if entry is None:
             raise ToolError(f"File not found: {file_path}")
@@ -676,6 +598,9 @@ def create_server(root: str, include: list[str] | None = None,
         """
         if not file_paths:
             return "No files requested."
+        indexer = state.indexer_for_files(file_paths)
+        if indexer is None:
+            return _not_ready()
         parts = []
         for fp in file_paths:
             parts.append(f"=== {fp} ===")
@@ -703,6 +628,9 @@ def create_server(root: str, include: list[str] | None = None,
         """
         if not symbols:
             return "No symbols requested."
+        indexer = state.indexer_for_files([item.get("file_path", "") for item in symbols])
+        if indexer is None:
+            return _not_ready()
         parts = []
         for item in symbols:
             fp = item.get("file_path", "")
@@ -729,6 +657,9 @@ def create_server(root: str, include: list[str] | None = None,
             function_name: name of the function to analyze
         """
         _require_valid_path(file_path)
+        indexer = state.indexer_for_files([file_path])
+        if indexer is None:
+            return _not_ready()
         entry = indexer.get_entry(file_path)
         if entry is None:
             raise ToolError(f"File not found: {file_path}")
@@ -751,6 +682,9 @@ def create_server(root: str, include: list[str] | None = None,
         """
         if file_path is not None:
             _require_valid_path(file_path)
+        indexer = state.wait_for_index()
+        if indexer is None:
+            return _not_ready()
         if file_path and indexer.get_entry(file_path) is None:
             raise ToolError(f"File not found: {file_path}")
         dead = indexer.find_dead_code(file_path=file_path)
@@ -782,6 +716,9 @@ def create_server(root: str, include: list[str] | None = None,
             symbol_name: name of the function/method to analyze
         """
         _require_valid_path(file_path)
+        indexer = state.wait_for_index()
+        if indexer is None:
+            return _not_ready()
         if indexer.get_entry(file_path) is None:
             raise ToolError(f"File not found: {file_path}")
         result = indexer.get_blast_radius(file_path, symbol_name)
@@ -825,6 +762,9 @@ def create_server(root: str, include: list[str] | None = None,
         """
         if file_path is not None:
             _require_valid_path(file_path)
+        indexer = state.wait_for_index()
+        if indexer is None:
+            return _not_ready()
         clones = indexer.detect_clones(file_path=file_path, min_lines=min_lines,
                                        should_stop=_cancel_check())
         if not clones:
@@ -861,6 +801,9 @@ def create_server(root: str, include: list[str] | None = None,
             language: filter by file extension without dot (e.g., "py", "js", "go")
             format: "full" (default) or "compact" (abbreviated)
         """
+        indexer = state.wait_for_index()
+        if indexer is None:
+            return _not_ready()
         results = indexer.search_symbols(
             query=query, type=type, parent=parent,
             has_doc=has_doc, min_complexity=min_complexity, language=language,
@@ -909,6 +852,9 @@ def create_server(root: str, include: list[str] | None = None,
             symbol_name: name of the function/class to find tests for
         """
         _require_valid_path(file_path)
+        indexer = state.wait_for_index()
+        if indexer is None:
+            return _not_ready()
         if indexer.get_entry(file_path) is None:
             raise ToolError(f"File not found: {file_path}")
         tests = indexer.find_tests(file_path, symbol_name)
@@ -922,40 +868,22 @@ def create_server(root: str, include: list[str] | None = None,
 
     # ── Graph-backed onboarding tools ────────────────────────────────────────
 
-    # Deliberately NOT gated via _tool(): this is the readiness probe.
-    # While startup indexing runs in the background, every other tool
-    # wait; agents can poll index_status to know when the server is
-    # ready without waiting.
+    # The readiness probe: never waits on IndexState, so agents can poll it
+    # while the other tools are still waiting for the data they need.
     @mcp.tool(annotations=READ_ONLY_TOOL)
     def index_status() -> dict:
-        """Report indexing status and graph stats.
+        """Report on index build progress, graph freshness and stats.
 
-        Never waits: while startup indexing is still running it returns
-        {"status": "indexing"} immediately. Other tools wait for the index
-        for a bounded time and then answer with a retry hint of their own,
-        so a slow first index never hangs a request. Once this returns
-        {"status": "ready"}, all tools answer without delay.
+        Never blocks: while the server is still indexing, "status" shows the
+        phase (discovering, indexing, building_graph) and file progress.
+        Other tools wait a bounded time for the data they need, then answer
+        with a retry hint rather than failing, so a slow first index never
+        hangs a request.
         """
-        if not ready.is_set():
-            return {
-                "graph_exists": False,
-                "status": "indexing",
-                "detail": ("startup indexing in progress; other tools wait "
-                           "briefly, then ask you to retry"),
-            }
-        if startup_error:
-            return {
-                "graph_exists": False,
-                "status": "failed",
-                "error": f"codetree startup failed: {startup_error}",
-            }
-        stats = graph_store.stats()
-        last = graph_store.get_meta("last_indexed_at")
         return {
             "graph_exists": True,
-            "status": "ready",
-            **stats,
-            "last_indexed_at": last,
+            **state.graph_stats(),
+            **state.status(),
         }
 
     @_tool()
@@ -968,6 +896,8 @@ def create_server(root: str, include: list[str] | None = None,
         Args:
             max_items: maximum items per section (default 5)
         """
+        if not state.wait_for_graph():
+            return _not_ready_dict("graph")
         return graph_queries.repository_map(max_items=max_items)
 
     @_tool()
@@ -984,6 +914,8 @@ def create_server(root: str, include: list[str] | None = None,
             path_hint: prefer results from files matching this path
             limit: max results (default 10)
         """
+        if not state.wait_for_graph():
+            return _not_ready_dict("graph")
         results = graph_queries.resolve_symbol(
             query, kind=kind,
             path_hint=_norm_rel(path_hint) if path_hint else None, limit=limit)
@@ -1020,6 +952,8 @@ def create_server(root: str, include: list[str] | None = None,
             limit: max results per page (default 10)
             offset: pagination offset (default 0)
         """
+        if not state.wait_for_graph():
+            return _not_ready_dict("graph")
         return graph_queries.search_graph(
             query=query, kind=kind,
             file_pattern=_norm_rel(file_pattern) if file_pattern else None,
@@ -1040,6 +974,8 @@ def create_server(root: str, include: list[str] | None = None,
             diff_scope: "working" (uncommitted), "staged", or "HEAD~1" for git-based analysis
             depth: max hop depth (default 3)
         """
+        if not state.wait_for_graph():
+            return _not_ready_dict("graph")
         return graph_queries.change_impact(
             symbol_query=symbol_query,
             diff_scope=diff_scope,
@@ -1067,10 +1003,16 @@ def create_server(root: str, include: list[str] | None = None,
         _require_valid_path(file_path)
 
         if mode == "cross_taint":
+            indexer = state.wait_for_index()
+            if indexer is None:
+                return _not_ready_dict()
             if indexer.get_entry(file_path) is None:
                 raise ToolError(f"File not found: {file_path}")
             return extract_cross_function_taint(indexer, _norm_rel(file_path), function_name, depth=depth)
 
+        indexer = state.indexer_for_files([file_path])
+        if indexer is None:
+            return _not_ready_dict()
         entry = indexer.get_entry(file_path)
         if entry is None:
             raise ToolError(f"File not found: {file_path}")
@@ -1094,6 +1036,9 @@ def create_server(root: str, include: list[str] | None = None,
         Args:
             top_n: max results to return (default 10)
         """
+        if not state.wait_for_graph():
+            return _not_ready("graph")
+        indexer = state.indexer
         results = graph_queries.find_hot_paths(indexer, top_n=top_n,
                                                should_stop=_cancel_check())
         if not results:
@@ -1122,6 +1067,8 @@ def create_server(root: str, include: list[str] | None = None,
         if file_path is not None:
             _require_valid_path(file_path)
             file_path = _norm_rel(file_path)
+        if not state.wait_for_graph():
+            return _not_ready("graph")
         result = graph_queries.get_dependency_graph(file_path=file_path, format=format)
         summary = f"\n\n{result['nodes']} files, {result['edges']} import edges"
         return result["content"] + summary
@@ -1202,6 +1149,9 @@ def create_server(root: str, include: list[str] | None = None,
         if file_path is not None:
             _require_valid_path(file_path)
             file_path = _norm_rel(file_path)
+        if not state.wait_for_graph():
+            return _not_ready("graph")
+        indexer = state.indexer
         results = graph_queries.suggest_docs(indexer, file_path=file_path, symbol_name=symbol_name)
         if not results:
             return "No undocumented functions found."
