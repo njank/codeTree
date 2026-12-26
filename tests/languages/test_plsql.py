@@ -6,7 +6,7 @@ import pytest
 
 pytest.importorskip("tree_sitter_plsql")
 
-from codetree.languages.plsql import PlsqlPlugin  # noqa: E402
+from codetree.languages.plsql import PlsqlPlugin, _for_last  # noqa: E402
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "plsql"
 
@@ -57,6 +57,92 @@ def test_skeleton_params_and_doc():
     assert get1["doc"].startswith("Returns the customer record")
 
 
+def test_params_leave_out_comments():
+    skeleton = plugin.extract_skeleton("""create package orders is
+  procedure save(pnId in number, -- id, größer als 0
+                 psText in varchar2 default 'a -- b',
+                 -- pnOld in number,
+                 pnMax in number default 5 -- the last one
+                );
+  procedure load(pnId /* key */ in number/* id */default 0, psText in varchar2 default '/* c */');
+end;""".encode())
+    params = {item["name"]: item["params"] for item in skeleton}
+    assert params["save"] == "(pnId in number, psText in varchar2 default 'a -- b', pnMax in number default 5 )"
+    assert params["load"] == "(pnId in number default 0, psText in varchar2 default '/* c */')"
+
+
+def _docs(source: str, encoding: str = "utf-8") -> dict:
+    return {item["name"]: item["doc"] for item in plugin.extract_skeleton(source.encode(encoding))}
+
+
+def test_doc_is_the_closest_comment_that_says_something():
+    docs = _docs("""create or replace package orders is
+  cnMax constant number := 5; -- Most lines of an order
+  procedure load;
+  /** Saves the order. */
+  /* save */
+  -- private
+  procedure save;
+  -- About the next procedures
+
+  /** Deletes the order. */
+  procedure remove;
+  -- Totals of all orders
+
+  -- private
+  procedure calcTotals;
+  -- Counts the lines
+  -- of an order
+  function countLines return number;
+end;""")
+    assert docs == {"orders": "", "load": "", "save": "Saves the order.", "remove": "Deletes the order.", "calcTotals": "", "countLines": "Counts the lines of an order"}
+
+
+@pytest.mark.parametrize("start", ["package orders is", "package body orders is", "type orders as object (", "type body orders is"])
+def test_comment_at_the_start_describes_the_package_or_type(start):
+    kind, end = ("member procedure save", ");") if "object" in start else ("procedure save", "end;")
+    if "body" in start:
+        kind += " is begin null; end;"
+    elif end == "end;":
+        kind += ";"
+
+    def docs(comments: str) -> tuple:
+        found = _docs(f"create or replace {start}\n{comments}{kind}\n{end}")
+        return found["orders"], found["save"]
+
+    assert docs("/** All orders. @headcom */\n") == ("All orders.", "")
+    assert docs("/** All orders\n* $Rev$ */\n/** Saves the order */\n") == ("All orders", "Saves the order")
+    assert docs("/** All orders */\n/** Saves the order */\n") == ("All orders", "Saves the order")
+    assert docs("/** All orders\n* $Rev$ */\n") == ("All orders", "")
+    assert docs("/** All orders */\n\n") == ("All orders", "")
+    assert docs("/** Saves the order */\n") == ("", "Saves the order")
+    assert docs("-- Saves the order\n-- and its lines\n") == ("", "Saves the order and its lines")
+
+
+def test_doc_of_a_package_or_type_without_a_member_below_the_comment():
+    assert _docs("create package orders is\n/** All orders */\ncnMax constant number := 5;\nprocedure save;\nend;") == {"orders": "All orders", "save": ""}
+    assert _docs("create type orders as object (\n/** All orders */\n)") == {"orders": "All orders"}
+    assert _docs("create type orders is table of number\n/** List of orders. @headcom */\n;") == {"orders": "List of orders."}
+    assert _docs("/** All orders */\ncreate package orders is\n/** Older text. @headcom */\nprocedure save;\nend;") == {"orders": "All orders", "save": ""}
+
+
+def test_doc_of_type_members():
+    docs = _docs("""create or replace type invoice under document (
+  /** Compares two invoices */
+  map member function hash return number,
+  nLines number, -- Number of lines
+  overriding member procedure save,
+  /** Reads an invoice */
+  not final static function load(pnId number) return invoice
+);""")
+    assert docs == {"invoice": "", "hash": "Compares two invoices", "save": "", "load": "Reads an invoice"}
+
+
+def test_doc_in_an_old_encoding():
+    source = "create package orders is\n  -- Prüft die Größe\n  procedure check_size;\nend;"
+    assert _docs(source, "cp1252")["check_size"] == _docs(source)["check_size"] == "Prüft die Größe"
+
+
 def test_skeleton_lines_are_one_based():
     sk = plugin.extract_skeleton(_read("customer_pkg.pks"))
     pkg = [i for i in sk if i["name"].lower() == "customer_pkg"][0]
@@ -99,6 +185,62 @@ def test_calls_not_from_comments_or_strings():
     calls = plugin.extract_calls_in_function(_read("customer_pkg.pkb"), "saveCustomer")
     lower = {c.lower() for c in calls}
     assert "validate" in lower
+
+
+def test_calls_contain_no_constants_fields_or_collections():
+    source = b"""create or replace package body p is
+function total return number is begin return 1; end;
+procedure run is
+  tab TTab;
+begin
+  if Orders.cnMax = tab(1).amount + total - cnMin then Orders.flush; end if;
+  tab.extend(helper(2));
+end;
+end;
+"""
+    assert plugin.extract_calls_in_function(source, "run") == ["extend", "flush", "helper", "total"]
+
+
+def test_raw_calls_name_type_scope_and_chain():
+    source = b"""create or replace package body p is
+procedure run is
+  doc Doc;
+  procedure save is begin doc.print(); Orders.flush; end;
+begin
+  doc.getLines()(1).save(total(2));
+  doc.getSid();
+  Orders.flush;
+  audit(1);
+end;
+end;
+"""
+    nested = [["Doc", ["save", "run", "p"], ["print.()"]], [None, ["save", "run", "p"], ["Orders.flush.()"]]]
+    own = [["Doc", ["run", "p"], ["getLines.().().save.()", "getSid.()"]], [None, ["run", "p"], ["Orders.flush.()", "audit.()", "total.()"]]]
+    assert plugin.raw_calls(source, {"name": "save", "parent": "run"}) == nested
+    assert plugin.raw_calls(source, {"name": "run", "parent": "p"}) == [own[0], nested[0], own[1], nested[1]]
+
+
+def test_result_is_kept_for_the_last_argument():
+    seen = []
+    length = _for_last(lambda text: seen.append(text) or len(text))
+    assert [length(text) for text in ("a", "a", "bc", "bc", "a")] == [1, 1, 2, 2, 1]
+    assert seen == ["a", "bc", "a"]
+
+
+def test_skeleton_names_types_only_where_they_lead_to_calls():
+    source = b"""create or replace package p is
+cnMax constant number := 1;
+gSid tab.sid%type;
+gRow tab%rowtype;
+gDoc Doc;
+type TRow is record (sid tab.sid%type, name varchar2(10), doc Doc);
+type TDocs is table of Doc;
+function getDoc(pSid number) return Doc;
+function getSid return number;
+end;
+"""
+    types = {item["name"]: item["value_type"] for item in plugin.extract_skeleton(source) if "value_type" in item}
+    assert types == {"p": {"grow": "tab", "gdoc": "Doc"}, "TRow": {"doc": "Doc"}, "TDocs": ["Doc"], "getDoc": "Doc"}
 
 
 def test_calls_unknown_function():

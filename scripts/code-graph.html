@@ -1,0 +1,2610 @@
+<!DOCTYPE html>
+<!--
+  Code graph viewer for codetree. This file is static: build_graph_html.py copies it, nothing generates or edits it.
+  It shows the JSON that lies next to it under the same name (code-graph.html reads code-graph.json). Everything that depends on the scanned code (symbol kinds, relations, flags, labels, icons, colours, links to editors, extra columns) comes from that JSON, so new languages and edge types only change build_graph_html.py; the format is described there in to_json().
+  MIT License, Copyright (c) 2023 Phosphor Icons, 300 of them embedded as a font. No other dependencies, no network access.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code graph</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Cpath d='M12 16h4m0 0V9.500h4M16 16v6.500h4' fill='none' stroke='%23fff' stroke-width='2'/%3E%3Cg fill='%23fff'%3E%3Crect x='5' y='13' width='7' height='6' rx='1.500'/%3E%3Crect x='20' y='6.500' width='7' height='6' rx='1.500'/%3E%3Crect x='20' y='19.500' width='7' height='6' rx='1.500'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+:root {
+  --gray-50: #f9fafb; --gray-100: #f3f4f6; --gray-200: #e5e7eb; --gray-300: #d1d5db; --gray-400: #9ca3af; --gray-500: #6b7280; --gray-600: #4b5563; --gray-700: #374151; --gray-800: #1f2937;
+  --blue-50: #eff6ff; --blue-100: #dbeafe; --blue-200: #bfdbfe; --blue-500: #3b82f6; --blue-600: #2563eb; --pink-500: #ec4899; --amber-50: #fffbeb; --amber-700: #b45309;
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / .05);
+  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / .1), 0 2px 4px -2px rgb(0 0 0 / .1);
+  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / .1), 0 4px 6px -4px rgb(0 0 0 / .1);
+  --shadow-xl: 0 20px 25px -5px rgb(0 0 0 / .1), 0 8px 10px -6px rgb(0 0 0 / .1);
+  --sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --mono: ui-monospace, 'Cascadia Mono', Consolas, Menlo, monospace;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { overflow: hidden; background: var(--gray-100); color: var(--gray-800); font: 14px/20px var(--sans); user-select: none; -webkit-text-size-adjust: 100%; }
+button, input, select { margin: 0; font: inherit; color: inherit; }
+button { padding: 0; border: 0; background: none; cursor: pointer; text-align: inherit; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--blue-500); outline-offset: 1px; }
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: var(--gray-100); }
+::-webkit-scrollbar-thumb { background: var(--gray-300); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: var(--gray-400); }
+.hide-scrollbar { scrollbar-width: none; }
+.hide-scrollbar::-webkit-scrollbar { display: none; }
+
+.ph { font: normal 16px/1 'Phosphor'; flex-shrink: 0; -webkit-font-smoothing: antialiased; }
+.ph.is-text { font: 700 11px/1 var(--sans); }
+.in { color: var(--pink-500); }
+.out { color: var(--blue-500); }
+
+/* Loader */
+#app-loading { position: absolute; inset: 0; z-index: 100; display: flex; flex-direction: column; align-items: center; justify-content: center; background: var(--gray-100); transition: opacity .3s; }
+#app-loading.is-done { opacity: 0; pointer-events: none; }
+.spinner { width: 48px; height: 48px; border: 4px solid var(--blue-500); border-top-color: transparent; border-radius: 50%; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.loading-title { margin-top: 16px; font-weight: 700; letter-spacing: .1em; color: var(--gray-500); }
+.loading-step { margin-top: 8px; font-size: 11px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: var(--gray-400); }
+
+#app { display: flex; height: 100dvh; }
+#stage { position: relative; flex: 1; min-width: 0; overflow: hidden; container: stage / inline-size; }
+
+/* Toolbar controls: 32 px tall on phones, 28 px from 640 px up */
+.ctl { display: flex; height: 32px; flex-shrink: 0; align-items: center; justify-content: center; gap: 4px; padding: 0 8px; border: 1px solid var(--gray-300); background: #fff; color: var(--gray-700); font-size: 12px; font-weight: 700; line-height: 16px; white-space: nowrap; transition: color .15s, background-color .15s; }
+.ctl:hover { background: var(--gray-50); }
+.ctl:disabled { opacity: .5; cursor: not-allowed; }
+.ctl.is-active { background: var(--blue-50); color: var(--blue-600); box-shadow: inset 0 2px 4px 0 rgb(0 0 0 / .05); }
+.ctl:focus-visible { z-index: 1; }
+.ctl-solo { border-radius: 4px; box-shadow: var(--shadow-sm); }
+.ctl-group { display: flex; flex-shrink: 0; border-radius: 4px; box-shadow: var(--shadow-sm); }
+.ctl-group > :first-child { border-radius: 4px 0 0 4px; }
+.ctl-group > :last-child { border-radius: 0 4px 4px 0; }
+.ctl-group > :only-child { border-radius: 4px; }
+.ctl-group > * + * { border-left: 0; }
+.ctl-group:empty { display: none; }
+.ctl-input { height: 32px; min-width: 0; padding: 0 8px; border: 1px solid var(--gray-300); border-radius: 4px; background: #fff; color: var(--gray-700); font-size: 12px; font-weight: 700; box-shadow: var(--shadow-sm); outline: none; }
+.ctl-input:focus { box-shadow: 0 0 0 3px var(--blue-200); }
+.ctl-input::placeholder { color: var(--gray-400); }
+select.ctl-input { width: 100%; cursor: pointer; }
+.zoom-reset-btn { min-width: 46px; }
+
+/* Action bar: bottom bar on phones, floating toolbar above. Groups that do not fit move to the burger menu. */
+#action-bar { position: absolute; bottom: 0; left: 0; z-index: 40; display: flex; width: 100%; align-items: center; gap: 8px; overflow-x: auto; padding: 8px 12px; border-top: 1px solid var(--gray-200); background: rgb(255 255 255 / .95); box-shadow: 0 -4px 10px rgb(0 0 0 / .05); }
+#search-container { position: relative; flex-shrink: 0; }
+#search-container > .ph { position: absolute; top: 50%; left: 8px; transform: translateY(-50%); font-size: 14px; color: var(--gray-400); pointer-events: none; }
+#global-search { width: 128px; padding-left: 28px; }
+#search-results { position: absolute; bottom: 100%; left: 0; z-index: 100; width: 340px; max-width: calc(100vw - 24px); max-height: min(420px, 60vh); margin-bottom: 4px; overflow-y: auto; border: 1px solid var(--gray-200); border-radius: 4px; background: #fff; box-shadow: var(--shadow-lg); }
+.search-result { display: block; width: 100%; padding: 8px; border-bottom: 1px solid var(--gray-100); }
+.search-result:hover, .search-result.is-active { background: var(--blue-50); }
+.search-kind { display: flex; align-items: center; gap: 4px; overflow: hidden; font-size: 10px; font-weight: 700; line-height: 14px; letter-spacing: .025em; text-transform: uppercase; white-space: nowrap; color: var(--blue-500); }
+.search-kind span { overflow: hidden; text-overflow: ellipsis; font-weight: 500; text-transform: none; color: var(--gray-400); }
+.search-name { overflow: hidden; font-size: 12px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; color: var(--gray-700); }
+.search-name b { color: var(--blue-600); }
+.search-empty { padding: 8px; font-size: 12px; font-style: italic; color: var(--gray-500); }
+.wide-only, .wider-only, .label { display: none; }
+
+#burger-menu { position: absolute; bottom: 60px; left: 12px; z-index: 100; width: 260px; max-width: calc(100% - 24px); max-height: calc(100% - 80px); overflow-y: auto; border: 1px solid var(--gray-200); border-radius: 8px; background: #fff; box-shadow: var(--shadow-xl); }
+.menu-section { display: flex; flex-direction: column; gap: 6px; padding: 8px; background: var(--gray-50); }
+.menu-section + .menu-section, .menu-section + .menu-item, .menu-item + .menu-section { border-top: 1px solid var(--gray-100); }
+.menu-title { padding: 0 4px; font-size: 11px; font-weight: 700; line-height: 16px; color: var(--gray-500); }
+.menu-row { display: flex; gap: 4px; }
+.menu-row .ctl { flex: 1; min-width: 0; }
+.menu-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.menu-grid .ctl { justify-content: flex-start; overflow: hidden; border-radius: 4px; font-weight: 600; }
+.menu-grid .toggle-label { display: inline; }
+.toggle-label { display: none; overflow: hidden; text-overflow: ellipsis; }
+.menu-item { display: flex; width: 100%; align-items: center; gap: 8px; padding: 10px 12px; font-size: 12px; font-weight: 700; cursor: pointer; }
+.menu-item:hover { background: var(--gray-50); }
+.menu-item .ph { font-size: 18px; color: var(--blue-500); }
+.menu-check { display: flex; align-items: center; gap: 8px; padding: 2px 4px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.menu-note { padding: 0 4px; font-size: 11px; line-height: 16px; color: var(--gray-500); user-select: text; }
+
+/* Tree: #link-layer (canvas) holds the lines and, far zoomed out, the cards; #tree-layer holds the cards at reading size */
+#viewport { position: absolute; inset: 0; overflow: hidden; cursor: grab; touch-action: none; }
+#viewport.is-dragging { cursor: grabbing; }
+#viewport.is-over-card { cursor: pointer; }
+#link-layer { position: absolute; inset: 0; width: 100%; height: 100%; }
+#tree-layer { position: absolute; top: 0; left: 0; width: 0; height: 0; transform-origin: 0 0; }
+.card { position: absolute; width: 256px; padding: 5px 12px 0 7px; border: 1px solid var(--gray-300); border-left-width: 6px; border-radius: 8px; background: #fff; box-shadow: var(--shadow-md); contain: layout style; cursor: pointer; }
+.card:hover { box-shadow: var(--shadow-lg); }
+.card.is-focus { box-shadow: var(--shadow-xl), 0 0 0 2px var(--blue-500); }
+.card.is-bundle { border-style: dashed; border-left-style: solid; background: var(--gray-50); }
+.card.is-outside { border-style: dashed; border-left-style: solid; }
+.card-head { display: flex; height: 12px; align-items: flex-start; gap: 4px; }
+.card-title { flex: 1; min-width: 0; overflow: hidden; font-size: 10px; font-weight: 700; line-height: 12px; text-overflow: ellipsis; white-space: nowrap; color: var(--gray-400); }
+.card-badges { display: flex; gap: 2px; color: var(--gray-400); }
+.card-badges .ph { font-size: 15px; }
+.card-name { height: 18px; margin-top: 2px; overflow: hidden; font-weight: 700; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
+.card-info { display: grid; height: 14px; margin-top: 4px; grid-template-columns: 1fr 1fr 1.6fr; gap: 4px; font-size: 11px; line-height: 14px; color: var(--gray-600); }
+.card-info > * { display: flex; min-width: 0; align-items: center; gap: 3px; white-space: nowrap; }
+.card-info .ph { font-size: 12px; }
+.card-info > :last-child { justify-content: flex-end; }
+.card-info > .preview { display: block; grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; color: var(--gray-500); }
+.card-open:hover { color: var(--blue-600); text-decoration: underline; }
+.card-extra { margin-top: 3px; padding-top: 3px; border-top: 1px solid var(--gray-100); font-size: 11px; line-height: 14px; color: var(--gray-500); }
+.card-extra.is-params { white-space: pre; }
+.card-extra > div { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.card-toggle { position: absolute; top: 30px; z-index: 1; display: flex; width: 20px; height: 20px; align-items: center; justify-content: center; transform: translateY(-50%); border: 1px solid var(--gray-300); border-radius: 50%; background: #fff; color: var(--gray-600); box-shadow: 0 1px 3px 0 rgb(0 0 0 / .1), 0 1px 2px -1px rgb(0 0 0 / .1); }
+.card-toggle::after { position: absolute; inset: -8px; content: ''; }
+.card-toggle:hover { background: var(--gray-100); }
+.card-toggle .ph { font-size: 12px; }
+.card-toggle.is-left { left: -15px; }
+.card-toggle.is-right { right: -11px; }
+
+#tooltip { position: absolute; z-index: 60; width: max-content; max-width: min(420px, 90%); padding: 6px 8px; border: 1px solid var(--gray-200); border-radius: 6px; background: #fff; box-shadow: var(--shadow-lg); font-size: 11px; line-height: 15px; color: var(--gray-600); pointer-events: none; overflow-wrap: anywhere; }
+#tooltip b { display: block; font-size: 12px; line-height: 16px; color: var(--gray-800); }
+
+#toast { position: fixed; top: 16px; z-index: 110; width: max-content; padding: 8px 14px; transform: translateX(-50%); border: 1px solid #fecaca; border-radius: 6px; background: #fef2f2; box-shadow: var(--shadow-lg); font-weight: 600; overflow-wrap: anywhere; color: #b91c1c; user-select: text; }
+#toast.is-hint { border-color: #fde68a; background: var(--amber-50); font-size: 12px; font-weight: 500; line-height: 18px; color: var(--amber-700); }
+#toast code { font: 12px/18px var(--mono); }
+
+#minimap { position: absolute; right: 8px; bottom: 56px; z-index: 45; width: 120px; height: 80px; overflow: hidden; border: 1px solid var(--gray-300); border-radius: 4px; background: rgb(156 163 175 / .85); cursor: pointer; touch-action: none; }
+#minimap canvas { width: 100%; height: 100%; }
+#minimap-viewfinder { position: absolute; border: 1.5px solid var(--gray-700); background: rgb(75 85 99 / .45); pointer-events: none; }
+
+#empty-state { position: absolute; inset: 0; z-index: 30; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; background: var(--gray-100); text-align: center; }
+#empty-state p { max-width: 560px; margin: 0; color: var(--gray-500); white-space: pre-line; user-select: text; }
+#empty-state code { font: 12px/18px var(--mono); color: var(--gray-700); }
+.primary { display: flex; align-items: center; gap: 8px; padding: 12px 24px; border-radius: 8px; background: var(--blue-600); color: #fff; font-weight: 700; box-shadow: 0 1px 3px 0 rgb(0 0 0 / .1); cursor: pointer; }
+.primary:hover { background: #1d4ed8; }
+.primary .ph { font-size: 20px; }
+body.is-dropping::after { position: fixed; inset: 8px; z-index: 200; border: 3px dashed var(--blue-500); border-radius: 12px; background: rgb(59 130 246 / .08); content: ''; pointer-events: none; }
+
+/* Details panel */
+#panel { display: flex; width: 450px; flex-shrink: 0; flex-direction: column; border-left: 1px solid var(--gray-300); background: #fff; box-shadow: 0 25px 50px -12px rgb(0 0 0 / .25); z-index: 50; }
+.panel-header { display: flex; height: 40px; flex-shrink: 0; align-items: center; justify-content: space-between; padding: 4px 4px 4px 8px; border-bottom: 1px solid var(--gray-200); background: var(--gray-50); }
+.panel-header h2 { margin: 0; font-size: 16px; color: var(--gray-700); }
+.icon-btn { display: flex; padding: 6px; border-radius: 4px; color: var(--gray-400); transition: color .15s, background-color .15s; }
+.icon-btn:hover { background: var(--gray-200); color: var(--gray-700); }
+.icon-btn .ph { font-size: 18px; }
+#panel-body { flex: 1; overflow-y: auto; padding: 8px 8px 24px; }
+.detail-name { display: flex; align-items: center; gap: 6px; font-size: 16px; font-weight: 700; line-height: 22px; overflow-wrap: anywhere; user-select: text; }
+.detail-name .ph { color: var(--gray-400); }
+.detail-path { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 4px; font-size: 12px; line-height: 18px; overflow-wrap: anywhere; color: var(--gray-500); }
+.detail-path > :not(.badge):has(+ .badge) { margin-right: 4px; }
+.link { color: var(--blue-600); cursor: pointer; }
+.link:hover { text-decoration: underline; }
+.badge { display: flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 9px; background: var(--gray-100); font-size: 11px; font-weight: 600; line-height: 16px; color: var(--gray-600); }
+.badge .ph { font-size: 12px; }
+.badge.is-file { background: var(--blue-50); box-shadow: inset 0 0 0 1px var(--blue-200); color: var(--blue-600); }
+.badge.is-file:hover { background: var(--blue-100); }
+.section { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--gray-200); }
+.section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 11px; font-weight: 600; line-height: 16px; color: var(--gray-500); }
+.section-head .count { font-weight: 700; color: var(--gray-700); }
+.doc { font-size: 12px; line-height: 17px; color: var(--gray-700); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.comment { color: #008000; }
+.code { margin: 0; padding: 6px 8px; border: 1px solid var(--gray-200); border-radius: 4px; background: var(--gray-50); font: 11px/16px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.rows { display: flex; flex-direction: column; gap: 4px; }
+.row { display: flex; width: 100%; min-height: 24px; align-items: center; gap: 6px; padding: 2px 6px; border: 1px solid var(--gray-200); border-radius: 4px; background: var(--gray-50); font-size: 12px; line-height: 18px; }
+.row:hover { color: var(--blue-600); border-color: var(--blue-200); }
+.row .ph { font-size: 14px; color: var(--gray-400); }
+.row .name { overflow: hidden; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.row .where { flex: 1 1 0; min-width: 40px; overflow: hidden; font-size: 11px; text-align: right; text-overflow: ellipsis; white-space: nowrap; color: var(--gray-400); }
+.row .calls { flex-shrink: 0; font-size: 11px; font-weight: 700; color: var(--gray-500); }
+.row-group { display: flex; gap: 4px; }
+.row-group .row { flex: 1; min-width: 0; width: auto; }
+.row-calls { display: flex; min-width: 42px; flex-shrink: 0; align-items: center; justify-content: flex-end; gap: 2px; padding: 0 4px; border: 1px solid var(--gray-200); border-radius: 4px; font-size: 11px; font-weight: 700; color: var(--gray-500); }
+.row-calls:hover { border-color: var(--blue-200); color: var(--blue-600); }
+.row-calls .ph { font-size: 11px; }
+.call-list { max-height: 260px; overflow-y: auto; margin: 0 0 4px 12px; padding: 4px 8px; border-left: 2px solid var(--blue-200); font-size: 11px; line-height: 17px; overflow-wrap: anywhere; }
+.call-list .ph { font-size: 10px; color: var(--gray-400); }
+.more { margin-top: 4px; font-size: 12px; font-weight: 700; color: var(--blue-500); }
+.more:hover { text-decoration: underline; }
+.none { font-size: 12px; font-style: italic; color: var(--gray-400); }
+#panel-filter { width: 100%; height: 28px; font-weight: 500; }
+#panel-filter + div > .section:first-child { margin-top: 10px; padding-top: 0; border-top: 0; }
+
+@media (min-width: 640px) {
+  .ctl, .ctl-input { height: 28px; }
+  #action-bar { bottom: 16px; left: 16px; width: auto; max-width: calc(100% - 32px); overflow: visible; padding: 0; border: 0; background: none; box-shadow: none; }
+  #global-search { width: 200px; }
+  #burger-menu { bottom: 52px; left: 16px; max-height: calc(100% - 68px); }
+  #minimap { right: 0; bottom: 0; width: 180px; height: 120px; border-width: 1px 0 0 1px; border-radius: 4px 0 0; }
+}
+@media (min-width: 1536px) { #panel { width: 500px; } }
+@media (max-width: 639px) { #panel { position: absolute; inset: 0; width: 100%; } }
+@container stage (min-width: 640px) { .label { display: inline; } }
+@container stage (min-width: 780px) { .wide-only { display: flex; } .narrow-only { display: none; } }
+@container stage (min-width: 1180px) { .wider-only { display: flex; } .not-wider { display: none; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+
+@font-face { font-family: 'Phosphor'; font-display: block; src: url(data:font/woff2;base64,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) format('woff2'); }
+</style>
+</head>
+<body>
+<div id="app-loading">
+  <div class="spinner"></div>
+  <div class="loading-title">LOADING...</div>
+  <div class="loading-step" id="app-loading-step"></div>
+</div>
+
+<div id="app">
+  <main id="stage">
+    <div id="viewport">
+      <canvas id="link-layer"></canvas>
+      <div id="tree-layer"></div>
+    </div>
+    <div id="tooltip" hidden></div>
+
+    <div id="empty-state" hidden>
+      <label class="primary"><i class="ph" data-icon="folder-open"></i> <span>Open graph file</span><input type="file" class="graph-file" accept=".json,.gz,.js" hidden></label>
+      <p id="empty-message"></p>
+    </div>
+
+    <nav id="action-bar" class="hide-scrollbar">
+      <button id="burger-btn" class="ctl ctl-solo" title="Menu" aria-label="Menu"><i class="ph" data-icon="list"></i></button>
+
+      <div id="search-container">
+        <i class="ph" data-icon="magnifying-glass"></i>
+        <input type="text" id="global-search" class="ctl-input" autocomplete="off" spellcheck="false" placeholder="Search..." title="Search by name, package.name, file or documentation (Ctrl+F)" aria-label="Search by name, package.name, file or documentation (Ctrl+F)">
+        <div id="search-results" hidden></div>
+      </div>
+
+      <div class="ctl-group">
+        <button id="back-btn" class="ctl" title="Back" aria-label="Back" disabled><i class="ph" data-icon="arrow-left"></i></button>
+        <button id="forward-btn" class="ctl" title="Forward" aria-label="Forward" disabled><i class="ph" data-icon="arrow-right"></i></button>
+      </div>
+
+      <div class="ctl-group">
+        <button class="mode-overview-btn ctl" title="Overview" aria-label="Overview"><i class="ph" data-icon="squares-four"></i> <span class="label">Overview</span></button>
+        <button class="mode-focus-btn ctl" title="Last symbol in focus: callers left, calls right" aria-label="Last symbol in focus: callers left, calls right"><i class="ph" data-icon="tree-structure"></i> <span class="label">Focus</span></button>
+      </div>
+
+      <div class="ctl-group wide-only">
+        <button class="zoom-out-btn ctl" title="Zoom out" aria-label="Zoom out"><i class="ph" data-icon="magnifying-glass-minus"></i></button>
+        <button class="zoom-reset-btn ctl" title="Zoom to 100 %" aria-label="Zoom to 100 %">100%</button>
+        <button class="zoom-in-btn ctl" title="Zoom in" aria-label="Zoom in"><i class="ph" data-icon="magnifying-glass-plus"></i></button>
+        <button class="zoom-fit-btn ctl" title="Fit to screen" aria-label="Fit to screen"><i class="ph" data-icon="corners-out"></i></button>
+      </div>
+
+      <div class="ctl-group wider-only detail-toggles"></div>
+      <div class="ctl-group wider-only flag-toggles"></div>
+    </nav>
+
+    <div id="burger-menu" class="hide-scrollbar" hidden>
+      <div class="menu-section">
+        <select class="ctl-input" id="jump-container"></select>
+        <select class="ctl-input" id="jump-hub"></select>
+        <select class="ctl-input" id="jump-repo" hidden></select>
+      </div>
+      <div class="menu-section not-wider">
+        <span class="menu-title">Show</span>
+        <div class="menu-grid detail-toggles"></div>
+        <div class="menu-grid flag-toggles"></div>
+      </div>
+      <div class="menu-section narrow-only">
+        <div class="menu-row">
+          <button class="zoom-out-btn ctl ctl-solo" title="Zoom out" aria-label="Zoom out"><i class="ph" data-icon="magnifying-glass-minus"></i></button>
+          <button class="zoom-reset-btn ctl ctl-solo" title="Zoom to 100 %" aria-label="Zoom to 100 %">100%</button>
+          <button class="zoom-in-btn ctl ctl-solo" title="Zoom in" aria-label="Zoom in"><i class="ph" data-icon="magnifying-glass-plus"></i></button>
+          <button class="zoom-fit-btn ctl ctl-solo" title="Fit to screen" aria-label="Fit to screen"><i class="ph" data-icon="corners-out"></i></button>
+        </div>
+      </div>
+      <div class="menu-section" id="relation-section" hidden>
+        <span class="menu-title">The tree follows</span>
+        <div id="relation-toggles"></div>
+      </div>
+      <div class="menu-section" id="opener-section" hidden>
+        <span class="menu-title">Open files with</span>
+        <select class="ctl-input" id="opener-select"></select>
+      </div>
+      <label class="menu-item"><i class="ph" data-icon="folder-open"></i> <span>Open graph file</span><input type="file" class="graph-file" accept=".json,.gz,.js" hidden></label>
+      <div class="menu-section"><div class="menu-note" id="graph-note"></div></div>
+    </div>
+
+    <div id="minimap" hidden><canvas></canvas><div id="minimap-viewfinder"></div></div>
+  </main>
+
+  <aside id="panel" hidden>
+    <div class="panel-header">
+      <h2>Details</h2>
+      <button id="close-panel" class="icon-btn" title="Close" aria-label="Close"><i class="ph" data-icon="x"></i></button>
+    </div>
+    <div id="panel-body"></div>
+  </aside>
+</div>
+<div id="toast" role="alert" hidden></div>
+
+<script>
+// Icon name:code point in the embedded font.
+const GLYPHS = 'list:e2f0 magnifying-glass:e30c magnifying-glass-minus:e30e magnifying-glass-plus:e310 arrow-left:e058 arrow-right:e06c arrow-up:e08e arrow-down:e03e arrow-counter-clockwise:e038 arrow-clockwise:e036 arrows-in:e09a arrows-out:e0a2 corners-out:e1d0 crosshair:e1d6 crosshair-simple:e1d8 tree-structure:e67c squares-four:e464 graph:eb58 map-trifold:e31a database:e1de caret-up:e13c caret-down:e136 caret-left:e138 caret-right:e13a x:e4f6 plus:e3d4 minus:e32a check:e182 copy:e1ca question:e3e8 info:e2ce warning:e4e0 warning-circle:e4e2 funnel:e266 sliders-horizontal:e434 dots-three:e1fe translate:e4a2 folder:e24a folder-open:e256 upload-simple:e4c0 download-simple:e20c file:e230 file-text:e23a file-code:e914 notepad:e63e note:e348 text-align-left:e484 article:e0a8 arrow-square-out:e5de arrow-square-in:e5dc sign-in:e428 sign-out:e42a house:e2c2 eye:e220 eye-slash:e224 play:e3d0 lightning:e2de flask:e79e test-tube:e7a0 package:e390 cube:e1da cube-focus:ed0a function:ebe4 code:e1bc code-simple:e1be code-block:eafe brackets-curly:e860 brackets-angle:e862 brackets-round:e864 brackets-square:e85e list-numbers:e2f6 list-bullets:e2f2 list-checks:eadc puzzle-piece:e596 plugs:eb56 plugs-connected:eb5a plug:e946 stack:e466 stack-simple:e468 textbox:eb0a text-t:e48a text-aa:e6ee hash:e2a2 hash-straight:e2a4 tag:e478 tag-simple:e47a at:e0ac link:e2e2 link-simple:e2e6 number-circle-one:e36a binary:ee60 math-operations:e31e sigma:eab8 equals:e21c percent:e3b6 infinity:e634 intersect:e2d2 unite:e87e exclude:e882 file-js:eb24 file-jsx:eb3a file-ts:eb26 file-tsx:eb3c file-css:eb34 file-html:eb38 file-vue:eb3e file-py:eb2c file-sql:ed4e file-rs:eb28 file-c:eb32 file-cpp:eb2e file-c-sharp:eb30 file-ini:eb33 file-md:ed50 file-csv:eb1c file-svg:ed08 files:e710 folders:e260 tree:e6da tree-view:ee48 git-branch:e278 git-commit:e27a git-merge:e280 git-pull-request:e282 git-fork:e27e git-diff:e27c table:e476 columns:e546 rows:e5a2 key:e2d6 lock:e2fa lock-open:e306 shield:e40a shield-check:e40c shield-warning:e412 globe:e288 globe-simple:e28e cloud:e1aa cloud-arrow-up:e1ae cloud-arrow-down:e1ac terminal:e47e terminal-window:eae8 browser:e0f4 browsers:e0f6 app-window:e5da desktop:e560 device-mobile:e1e0 cpu:e610 memory:e9c4 hard-drive:e29e hard-drives:e2a0 network:edde share-network:e408 share-fat:ed52 flow-arrow:e6ec path:e39c signpost:e89c target:e47c cursor:e1dc cursor-click:e7c8 cursor-text:e7d8 keyboard:e2d8 queue:e6ac robot:e762 rocket:e3fc rocket-launch:e3fe gear:e270 gear-six:e272 gear-fine:e87c wrench:e5d4 hammer:e80e toolbox:eca0 screwdriver:e86e bug:e5f4 bug-beetle:e5f6 bug-droid:e5f8 seal-check:e606 check-circle:e184 check-square:e186 x-circle:e4f8 x-square:e4fa prohibit:e3de warning-octagon:e4e4 timer:e492 clock:e19a clock-counter-clockwise:e1a0 clock-clockwise:e19e calendar:e108 calendar-blank:e10a hourglass:e2b2 user:e4c2 users:e4d6 user-gear:e4cc user-circle:e4c4 identification-card:e2c8 star:e46a fire:e242 flame:e624 flag:e244 bookmark:e0e8 bookmark-simple:e0ea book:e0e2 book-open:e0e6 books:e758 graduation-cap:e62c trash:e4a6 pencil:e3ae pencil-simple:e3b4 note-pencil:e34c floppy-disk:e248 export:eaf0 share:e406 chart-bar:e150 chart-line:e154 chart-line-up:e156 chart-pie-slice:e15a gauge:e628 speedometer:ee74 trend-up:e4ae trend-down:e4ac thermometer:e5c6 recycle:e75a repeat:e3f6 shuffle:e422 sort-ascending:e444 sort-descending:e446 swap:e83c arrows-left-right:e0a0 arrows-down-up:e098 arrows-merge:ed3e arrows-split:ed3c toggle-left:e674 toggle-right:e676 power:e3da skull:e916 ghost:e62a archive:e00c archive-box:e00e briefcase:e0ee buildings:e102 factory:e760 truck:e4b4 shipping-container:e78c barcode:e0b8 qr-code:e3e6 receipt:e3ec invoice:ee42 coin:e60e coins:e78e currency-eur:e554 currency-dollar:e550 envelope:e214 envelope-simple:e218 paper-plane:e394 paper-plane-tilt:e398 bell:e0ce megaphone:e324 chat:e15c chat-text:e17a phone:e3b8 image:e2ca images:e836 paint-brush:e6f0 palette:e6c8 swatches:e5b8 layout:e6d6 sidebar:eab6 kanban:eb54 circle:e18a square:e45e triangle:e4b0 diamond:e1ec hexagon:e2ae polygon:e6d0 circles-three:e192 circles-four:e190 dots-six:e794 asterisk:e0aa asterisk-simple:e832 number-square-one:e36c push-pin:e3e2 map-pin:e316 compass:e1c8 atom:e5e4 brain:e74e magic-wand:e6b6 sparkle:e6a2 lightbulb:e2dc eyeglasses:e7ba fingerprint:e23e scan:ebb6 scissors:eae0 crown:e614 leaf:e2da plant:ebae bird:e72c fish:e728 cat:e748 dog:e74a coffee:e1c2';
+</script>
+<script>
+'use strict';
+
+// ================================================================ config
+
+const FORMAT_VERSION = 1;
+const SETTINGS_KEY = 'codeGraphViewer';
+
+/** Card and column geometry in px at 100 %. The heights must match the .card rules in the style sheet. */
+const CARD = Object.freeze({
+  width: 256,
+  column: 320,
+  height: 62,
+  anchor: 31, // links and toggles are at the height of the name, however many parameters follow below
+  gap: 4,
+  familyGap: 12,
+  maxBand: 330, // room a card with many children gets in its own column at most
+  text: 230,
+  line: 14,
+  section: 7, // margin, border and padding of an optional section
+});
+
+const TREE = Object.freeze({
+  bundleFrom: 20, // longer lists are bundled by package or class
+  autoDepth: 2, // levels opened on their own, as long as they fit the screen
+  crossLimit: 300, // more cross links than this are only drawn for the card under the pointer
+  fadeFrom: 12, // more links than this to cards outside the view are drawn faintly
+});
+
+/** Limits for one family of the overview, and gaps. titleSize and titleRoom are screen px, whatever the zoom. */
+const OVERVIEW = Object.freeze({ children: 8, levels: 6, minMembers: 24, maxMembers: 90, gap: 28, titleSize: 16, titleRoom: 44, regionGap: 200 });
+
+/** Wheel and pinch: factor = exp(-deltaY in px * sensitivity). Below `readable` the cards are painted on the canvas. */
+const ZOOM = Object.freeze({ min: 0.2, max: 2, step: 0.1, wheelSensitivity: 0.00095, pinchSensitivity: 0.01, maxWheelFactor: 1.25, readable: 0.42, names: 0.22, labels: 0.25, maxLabels: 45, maxElements: 700 });
+const DRAG_THRESHOLD = 5;
+const ANIMATION_MS = 320;
+
+const COLORS = Object.freeze({ link: '#6b7280', cross: '#9ca3af', out: '#3b82f6', in: '#ec4899', border: '#d1d5db', name: '#1f2937', muted: '#6b7280', none: '#e5e7eb' });
+const TINT = 0.2;
+const DETAILS = ['params', 'doc']; // what a card of the focus tree can show below the name
+
+// ================================================================ state
+
+const state = {
+  view: 'overview', // or 'focus'
+  focus: -1,
+  open: [], // keys of the opened cards of the focus tree, in the order they were opened
+  panel: true,
+  details: { params: false, doc: false },
+  shown: {}, // flag id -> boolean, overrides "hidden" of the flag
+  follow: {}, // relation id -> boolean, overrides "tree" of the relation
+  opener: '',
+  working: {}, // opener id -> true, once a click on a file left the page
+};
+const SAVED = ['panel', 'details', 'shown', 'follow', 'opener', 'working'];
+
+const Settings = {
+  load() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+      SAVED.forEach(key => { if (typeof saved[key] === typeof state[key] && saved[key] !== null) state[key] = typeof state[key] === 'object' ? { ...state[key], ...saved[key] } : saved[key]; });
+    } catch (err) { /* storage blocked or damaged: defaults */ }
+  },
+  save() {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(Object.fromEntries(SAVED.map(key => [key, state[key]]))));
+    } catch (err) { /* storage blocked: settings last until the page is closed */ }
+  },
+};
+
+// ================================================================ helpers
+
+const $ = selector => document.querySelector(selector);
+const $$ = selector => [...document.querySelectorAll(selector)];
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+/** Everything that comes from the graph file passes through here before it is put into markup. */
+function esc(value) {
+  return value === null || value === undefined ? '' : String(value).replace(/[&<>"']/g, ch => HTML_ESCAPES[ch]);
+}
+
+function num(value) { return Number(value).toLocaleString('en'); }
+function plural(count, noun) { return `${num(count)} ${noun}${count === 1 ? '' : 's'}`; }
+const compare = new Intl.Collator('en', { sensitivity: 'base', numeric: true }).compare;
+const clamp = (value, low, high) => Math.min(Math.max(value, low), high);
+
+/** Texts for the neighbours of a symbol, or of a whole package or class. */
+const sideTitle = (out, byOwner) => (byOwner ? (out ? 'Uses' : 'Used by') : out ? 'Calls' : 'Callers');
+const openTitle = place => `Open ${place.full}, line ${place.line}`;
+
+/** Path in the notation of its system: with backslashes if it has a drive letter or is a network path. */
+const nativePath = path => (/^([a-z]:|\/)\//i.test(path) ? path.replaceAll('/', '\\') : path);
+
+const glyphs = new Map(GLYPHS.split(' ').map(entry => entry.split(':')).map(([name, code]) => [name, String.fromCodePoint(parseInt(code, 16))]));
+
+/** Icon element. The names of the graph file that the embedded font does not have are shown as text. */
+function icon(name, classes = '') {
+  const glyph = glyphs.get(name);
+  return `<i class="ph ${glyph ? '' : 'is-text '}${classes}" aria-hidden="true">${glyph || esc(name)}</i>`;
+}
+
+const SANS = getComputedStyle(document.documentElement).getPropertyValue('--sans');
+const FONTS = Object.freeze({ name: `700 14px ${SANS}`, small: `11px ${SANS}`, label: `700 11px ${SANS}` });
+const measureContext = document.createElement('canvas').getContext('2d');
+const widths = new Map();
+
+function textWidth(text, font) {
+  const key = font + text;
+  let width = widths.get(key);
+  if (width === undefined) {
+    measureContext.font = font;
+    width = measureContext.measureText(text).width;
+    widths.set(key, width);
+  }
+  return width;
+}
+
+/** Lines of at most `width` px. A word that is longer than a line is broken after a dot, or else anywhere. Further lines are indented. */
+function wrapped(text, width, font) {
+  const fits = line => textWidth(line.trimEnd(), font) <= width;
+  if (fits(text)) return [text];
+  const indent = '   ';
+  const lines = [];
+  let line = '';
+  const parts = text.split(/(?<= )/).flatMap(word => (fits(indent + word) ? word : word.split(/(?<=\.)/)));
+  for (let part of parts) {
+    if (line.trim() && !fits(line + part)) {
+      lines.push(line.trimEnd());
+      line = indent;
+    }
+    while (!fits(line + part)) {
+      let length = part.length - 1;
+      while (length > 1 && !fits(line + part.slice(0, length))) length--;
+      lines.push(line + part.slice(0, length));
+      line = indent;
+      part = part.slice(length);
+    }
+    line += part;
+  }
+  return [...lines, line.trimEnd()];
+}
+
+/** "(a in number, b in varchar2 := ',')" as one line per parameter. `quotes` are the characters that enclose strings. */
+function paramLines(text, quotes) {
+  const inner = text.replace(/^\(|\)$/g, '');
+  const lines = [];
+  let depth = 0, from = 0, quote = '';
+  for (let i = 0; i < inner.length; i++) {
+    const char = inner[i];
+    if (quote) quote = char === quote ? '' : quote;
+    else if (quotes.includes(char)) quote = char;
+    else if ('([{<'.includes(char)) depth++;
+    else if (')]}>'.includes(char) && !'=-'.includes(inner[i - 1])) depth = Math.max(0, depth - 1); // not => and ->
+    else if (char === ',' && depth === 0) {
+      lines.push(inner.slice(from, i + 1));
+      from = i + 1;
+    }
+  }
+  return [...lines, inner.slice(from)].map(line => line.trim()).filter(Boolean);
+}
+
+const stripes = new Map();
+
+function stripeColor(text) {
+  if (!text) return COLORS.none;
+  let color = stripes.get(text);
+  if (!color) {
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) hash = (Math.imul(hash, 31) + text.charCodeAt(i)) | 0;
+    color = `hsl(${Math.round(((hash >>> 0) * 0.618033988749895) % 1 * 360)}, 65%, 65%)`;
+    stripes.set(text, color);
+  }
+  return color;
+}
+
+/** `color` (#rrggbb) mixed into white, opaque so that lines behind a card stay hidden. */
+function tint(color) {
+  if (!/^#[0-9a-f]{6}$/i.test(color || '')) return '#ffffff';
+  const channel = at => Math.round(255 - (255 - parseInt(color.slice(at, at + 2), 16)) * TINT);
+  return `rgb(${channel(1)}, ${channel(3)}, ${channel(5)})`;
+}
+
+function starts(sizes) {
+  const result = new Uint32Array(sizes.length + 1);
+  for (let i = 0; i < sizes.length; i++) result[i + 1] = result[i] + sizes[i];
+  return result;
+}
+
+let toastTimer = 0;
+
+/** Message above the tree. It stays while the pointer is on it, to select text. */
+function toast(html, classes = '') {
+  const element = $('#toast');
+  const room = $('#stage').clientWidth;
+  const hide = () => {
+    if (element.matches(':hover')) toastTimer = setTimeout(hide, 1000);
+    else element.hidden = true;
+  };
+  clearTimeout(toastTimer);
+  element.className = classes;
+  element.innerHTML = html;
+  element.style.left = `${room / 2}px`;
+  element.style.maxWidth = `${Math.min(720, room - 32)}px`;
+  element.hidden = false;
+  toastTimer = setTimeout(hide, 8000);
+}
+
+const nextPaint = () => new Promise(resolve => { requestAnimationFrame(() => setTimeout(resolve, 0)); });
+
+// ================================================================ reading graph files
+
+/**
+ * The data lies next to this page under the same name: code-graph.html reads code-graph.json, "?data=other" reads other.json.
+ * Browsers do not let a page opened by double-click (file://) fetch a file, but they run scripts from its folder. There the same JSON comes from code-graph.json.js, gzipped inside a call of codetreeGraph().
+ */
+const Io = (() => {
+  function dataName() {
+    const wanted = new URLSearchParams(location.search).get('data');
+    if (wanted && !/[\\/:]/.test(wanted)) return wanted.replace(/\.json(\.js)?$/i, '');
+    return decodeURIComponent(location.pathname.split('/').pop()).replace(/\.html?$/i, '') || 'code-graph';
+  }
+
+  function unpack(base64) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
+  }
+
+  function fromScript(url) {
+    return new Promise((resolve, reject) => {
+      window.codetreeGraph = base64 => resolve(unpack(base64));
+      const script = document.createElement('script');
+      script.src = url;
+      script.onerror = () => reject(new Error('missing'));
+      document.head.append(script);
+    });
+  }
+
+  async function beside() {
+    const name = encodeURIComponent(dataName());
+    if (location.protocol === 'file:') return fromScript(`${name}.json.js`);
+    const response = await fetch(`${name}.json`, { cache: 'no-cache' });
+    if (!response.ok) throw new Error(response.status === 404 ? 'missing' : `${response.status} ${response.statusText}`);
+    return response.json();
+  }
+
+  async function fromFile(file) {
+    const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+    if (head[0] === 0x1f && head[1] === 0x8b) return new Response(file.stream().pipeThrough(new DecompressionStream('gzip'))).json();
+    const text = await file.text();
+    const packed = text.match(/^codetreeGraph\("([^"]+)"\)/);
+    return packed ? unpack(packed[1]) : JSON.parse(text);
+  }
+
+  return { beside, fromFile, dataName };
+})();
+
+// ================================================================ model
+
+/**
+ * The graph in memory. A node is a symbol, a file, or a name that was not found in the scanned code. An owner is a package, class or file, or a symbol that belongs to none; every node has one.
+ * Counts and links between owners depend on the filters and are recomputed by applyFilters().
+ */
+const Model = (() => {
+  let data;
+  let count = 0;
+  let name, kind, parent, flags, placeStart, owner;
+  let owners, ownerAt, memberStart, members;
+  let outStart, outTarget, outGroup, inStart, inSource, inGroup;
+  let hidden = 0;
+  let follow; // per group of edges
+  let incoming, outgoing; // number of neighbours per node
+  let between; // links between owners: { from, to, calls, start, inStart, inLink }
+  let ownerCounts;
+  let lowerNames = null;
+  let lowerDocs = null;
+
+  function load(json) {
+    if (!json || json.format !== 'codetree-graph') throw new Error('this is not a code graph file.');
+    if (json.version !== FORMAT_VERSION) throw new Error(`format version ${json.version} needs a newer viewer.`);
+    data = { flags: [], openers: [], columns: [], ...json };
+    count = data.nodes.name.length;
+    name = data.nodes.name;
+    kind = Uint16Array.from(data.nodes.kind);
+    parent = Int32Array.from(data.nodes.parent);
+    flags = Int32Array.from(data.nodes.flags);
+    placeStart = starts(data.nodes.places);
+    lowerNames = lowerDocs = null;
+    findOwners();
+    readEdges();
+    applyFilters();
+  }
+
+  function findOwners() {
+    const holds = data.kinds.map(k => Boolean(k.container));
+    owner = new Int32Array(count);
+    for (let i = 0; i < count; i++) {
+      let top = i;
+      while (!holds[kind[top]] && parent[top] >= 0) top = parent[top];
+      owner[i] = top;
+    }
+    owners = Int32Array.from({ length: count }, (_, i) => i).filter(i => owner[i] === i);
+    ownerAt = new Int32Array(count).fill(-1);
+    owners.forEach((node, u) => { ownerAt[node] = u; });
+    const sizes = new Uint32Array(owners.length);
+    for (let i = 0; i < count; i++) sizes[ownerAt[owner[i]]]++;
+    memberStart = starts(sizes);
+    members = new Int32Array(count);
+    const cursor = memberStart.slice();
+    for (let i = 0; i < count; i++) members[cursor[ownerAt[owner[i]]]++] = i;
+  }
+
+  function readEdges() {
+    const outSizes = new Uint32Array(count);
+    const inSizes = new Uint32Array(count);
+    data.edges.forEach(group => {
+      group.source.forEach((source, k) => { outSizes[source] += group.count[k]; });
+      group.target.forEach(target => { inSizes[target]++; });
+    });
+    outStart = starts(outSizes);
+    outTarget = new Int32Array(outStart[count]);
+    outGroup = new Uint8Array(outStart[count]);
+    const cursor = outStart.slice();
+    data.edges.forEach((group, g) => {
+      let at = 0;
+      group.source.forEach((source, k) => {
+        for (let end = at + group.count[k]; at < end; at++) {
+          const p = cursor[source]++;
+          outTarget[p] = group.target[at];
+          outGroup[p] = g;
+        }
+      });
+    });
+
+    inStart = starts(inSizes);
+    inSource = new Int32Array(inStart[count]);
+    inGroup = new Uint8Array(inStart[count]);
+    const inCursor = inStart.slice();
+    for (let source = 0; source < count; source++) {
+      for (let p = outStart[source]; p < outStart[source + 1]; p++) {
+        const q = inCursor[outTarget[p]]++;
+        inSource[q] = source;
+        inGroup[q] = outGroup[p];
+      }
+    }
+  }
+
+  const edgesOf = out => (out ? [outStart, outTarget, outGroup] : [inStart, inSource, inGroup]);
+
+  const visible = i => (flags[i] & hidden) === 0;
+  const follows = relation => state.follow[relation.id] ?? Boolean(relation.tree);
+
+  function applyFilters() {
+    hidden = data.flags.reduce((mask, flag) => (flag.hidden && !state.shown[flag.id] ? mask | flag.bit : mask), 0);
+    follow = Uint8Array.from(data.edges, group => (follows(data.relations[group.relation]) ? 1 : 0));
+    incoming = new Uint32Array(count);
+    outgoing = new Uint32Array(count);
+
+    const units = owners.length;
+    const seen = new Int32Array(count).fill(-1);
+    const mark = new Int32Array(units).fill(-1);
+    const calls = new Uint32Array(units);
+    const start = new Uint32Array(units + 1);
+    const from = [], to = [], times = [];
+    let touched = [];
+
+    const reach = (u, target) => {
+      if (!visible(target) && visible(owner[target])) return;
+      const v = ownerAt[owner[target]];
+      if (v === u) return;
+      if (mark[v] !== u) {
+        mark[v] = u;
+        calls[v] = 0;
+        touched.push(v);
+      }
+      calls[v]++;
+    };
+
+    for (let u = 0; u < units; u++) {
+      touched = [];
+      for (let m = memberStart[u]; m < memberStart[u + 1]; m++) {
+        const source = members[m];
+        const counts = visible(source);
+        const links = counts || !visible(owners[u]);
+        for (let p = outStart[source]; p < outStart[source + 1]; p++) {
+          if (!follow[outGroup[p]]) continue;
+          const target = outTarget[p];
+          if (links) reach(u, target);
+          if (target === source || seen[target] === source) continue;
+          seen[target] = source;
+          if (counts) incoming[target]++;
+          if (visible(target)) outgoing[source]++;
+        }
+      }
+      touched.forEach(v => {
+        from.push(u);
+        to.push(v);
+        times.push(calls[v]);
+      });
+      start[u + 1] = to.length;
+    }
+
+    const inSizes = new Uint32Array(units);
+    to.forEach(v => { inSizes[v]++; });
+    const incomingStart = starts(inSizes);
+    const inLink = new Uint32Array(to.length);
+    const cursor = incomingStart.slice();
+    to.forEach((v, link) => { inLink[cursor[v]++] = link; });
+    between = { from, to, calls: times, start, inStart: incomingStart, inLink };
+
+    ownerCounts = { in: new Uint32Array(units), out: new Uint32Array(units) };
+    to.forEach((v, link) => {
+      const u = from[link];
+      if (visible(owners[v])) ownerCounts.out[u]++;
+      if (visible(owners[u])) ownerCounts.in[v]++;
+    });
+  }
+
+  /** Neighbours of a node in one direction. byOwner: whole packages and classes instead of single symbols. */
+  function links(i, out, byOwner) {
+    const list = [];
+    if (byOwner) {
+      const u = ownerAt[i];
+      const first = out ? between.start : between.inStart;
+      for (let p = u < 0 ? 0 : first[u]; u >= 0 && p < first[u + 1]; p++) {
+        const link = out ? p : between.inLink[p];
+        const node = owners[out ? between.to[link] : between.from[link]];
+        if (visible(node)) list.push({ node, calls: between.calls[link] });
+      }
+      return list;
+    }
+    const seen = new Set([i]);
+    const [first, nodes, groups] = edgesOf(out);
+    for (let p = first[i]; p < first[i + 1]; p++) {
+      const node = nodes[p];
+      if (!follow[groups[p]] || seen.has(node) || !visible(node)) continue;
+      seen.add(node);
+      list.push({ node, calls: 1 });
+    }
+    return list;
+  }
+
+  function counts(i, byOwner) {
+    if (!byOwner) return { in: incoming[i], out: outgoing[i] };
+    const u = ownerAt[i];
+    return { in: ownerCounts.in[u], out: ownerCounts.out[u] };
+  }
+
+  function related(i, relation, out) {
+    const [first, nodes, groups] = edgesOf(out);
+    const found = new Set();
+    for (let p = first[i]; p < first[i + 1]; p++) if (data.edges[groups[p]].relation === relation && nodes[p] !== i) found.add(nodes[p]);
+    return [...found].map(node => ({ node, calls: 1 }));
+  }
+
+  function callsBetween(from, to) {
+    const found = new Map();
+    const u = ownerAt[from];
+    for (let m = memberStart[u]; m < memberStart[u + 1]; m++) {
+      const source = members[m];
+      for (let p = outStart[source]; p < outStart[source + 1]; p++) {
+        const target = outTarget[p];
+        if (follow[outGroup[p]] && owner[target] === to) found.set(`${source} ${target}`, { source, target });
+      }
+    }
+    return [...found.values()].sort((a, b) => a.source - b.source || a.target - b.target);
+  }
+
+  function isRecursive(i) {
+    for (let p = outStart[i]; p < outStart[i + 1]; p++) if (outTarget[p] === i) return true;
+    return false;
+  }
+
+  // ---------------------------------------------------------------- texts
+
+  const kindOf = i => data.kinds[kind[i]];
+  const hasPlace = i => placeStart[i] < placeStart[i + 1];
+  const fileOf = i => data.places.file[placeStart[i]];
+  const repoOf = i => (hasPlace(i) ? data.files.repo[fileOf(i)] : -1);
+  const folderOf = i => data.files.path[fileOf(i)].split('/').slice(0, -1).join('/');
+
+  function ancestors(i) {
+    const list = [];
+    for (let up = parent[i]; up >= 0; up = parent[up]) list.unshift(up);
+    return list;
+  }
+
+  function caption(i) {
+    if (!hasPlace(i)) return kindOf(i).label || '';
+    if (parent[i] >= 0) return ancestors(i).map(up => name[up]).join(' › ');
+    const folder = folderOf(i).split('/').pop();
+    return data.repos.length > 1 ? `${data.repos[repoOf(i)].name}${folder ? ` / ${folder}` : ''}` : folder || data.repos[repoOf(i)].name;
+  }
+
+  const stripe = i => (hasPlace(i) ? stripeColor(name[owner[i]]) : COLORS.none);
+
+  const fullName = i => [...ancestors(i), i].map(part => name[part]).join('.');
+
+  function address(i) {
+    const full = fullName(i);
+    return find(full) === i || !hasPlace(i) ? full : `${full}@${data.files.path[fileOf(i)]}`;
+  }
+
+  function find(wanted) {
+    const [full, path] = wanted.split('@');
+    for (let i = 0; i < count; i++) {
+      if (full.endsWith(name[i]) && fullName(i) === full && (!path || (hasPlace(i) && data.files.path[fileOf(i)] === path))) return i;
+    }
+    return -1;
+  }
+
+  const oneLine = string => data.strings[string].replace(/<br\s*\/?>/gi, ' ').replace(/\s+/g, ' ').trim();
+
+  function places(i) {
+    const list = [];
+    for (let p = placeStart[i]; p < placeStart[i + 1]; p++) {
+      const file = data.places.file[p];
+      const path = data.files.path[file];
+      list.push({ index: p, path, extension: path.split('.').pop(), full: nativePath(`${data.repos[data.files.repo[file]].root}/${path}`), line: data.places.line[p], doc: oneLine(data.places.doc[p]) });
+    }
+    return list;
+  }
+
+  function text(i, column) {
+    for (let p = placeStart[i]; p < placeStart[i + 1]; p++) {
+      const found = oneLine(data.places[column][p]);
+      if (found) return found;
+    }
+    return '';
+  }
+
+  /** Parameters of a routine, one line each. In Rust a single quote also starts a lifetime. */
+  const params = i => (hasPlace(i) ? paramLines(text(i, 'params'), data.files.language[fileOf(i)] === 'rs' ? '"' : '"\'') : []);
+
+  // ---------------------------------------------------------------- lists
+
+  function childrenOf(i) {
+    const list = [];
+    const u = ownerAt[owner[i]];
+    for (let m = memberStart[u]; m < memberStart[u + 1]; m++) if (parent[members[m]] === i) list.push(members[m]);
+    if (u >= 0 && owner[i] === i) owners.forEach(node => { if (parent[node] === i) list.push(node); });
+    return list;
+  }
+
+  function hubs(limit) {
+    return Array.from({ length: count }, (_, i) => i).filter(i => hasPlace(i) && visible(i) && incoming[i] > 1).sort((a, b) => incoming[b] - incoming[a]).slice(0, limit);
+  }
+
+  function hub() {
+    const [best] = hubs(1);
+    return best === undefined ? owners.find(hasPlace) ?? -1 : best;
+  }
+
+  /**
+   * Search by name. The last word must occur in the name, the words before it in the name or in what encloses it ("orders cancel", "Orders.Cancel").
+   * If there is room left in the result, file names and documentation that contain the whole query follow.
+   */
+  function search(query, limit) {
+    const words = query.toLowerCase().split(/[\s.:/\\]+/).filter(Boolean);
+    if (words.length === 0) return [];
+    if (!lowerNames) lowerNames = name.map(text => text.toLowerCase());
+    const last = words.pop();
+    const hits = [];
+    for (let i = 0; i < count; i++) {
+      const at = lowerNames[i].indexOf(last);
+      if (at < 0) continue;
+      if (words.length > 0) {
+        const around = ancestors(i).map(up => lowerNames[up]).join(' ') + (hasPlace(i) ? ` ${data.repos[repoOf(i)].name.toLowerCase()} ` : ' ') + lowerNames[i];
+        if (!words.every(word => around.includes(word))) continue;
+      }
+      const original = name[i][at];
+      const wordStart = at === 0 || original !== original.toLowerCase() || /[^a-z0-9]/i.test(name[i][at - 1]);
+      let score = lowerNames[i] === last ? 4000 : at === 0 ? 3000 : wordStart ? 2000 : 1000;
+      score += Math.min(Math.log2(1 + incoming[i]) * 40 + (owner[i] === i ? 150 : 0), 900) - Math.min(name[i].length, 90);
+      if (!visible(i)) score -= 5000;
+      hits.push({ node: i, score });
+    }
+    hits.sort((a, b) => b.score - a.score || a.node - b.node);
+    hits.length = Math.min(hits.length, limit);
+    if (hits.length < limit && query.length > 2) searchTexts(query.toLowerCase(), limit, hits);
+    return hits;
+  }
+
+  function searchTexts(phrase, limit, hits) {
+    const known = new Set(hits.map(hit => hit.node));
+    const add = (node, via, found) => {
+      if (known.has(node)) return;
+      known.add(node);
+      hits.push({ node, via, text: found });
+    };
+    for (let u = 0; u < owners.length && hits.length < limit; u++) {
+      const node = owners[u];
+      if (hasPlace(node) && data.files.path[fileOf(node)].toLowerCase().includes(phrase)) add(node, 'File', data.files.path[fileOf(node)]);
+    }
+    if (!lowerDocs) lowerDocs = data.strings.map(text => text.toLowerCase());
+    for (let i = 0; i < count && hits.length < limit; i++) {
+      for (let p = placeStart[i]; p < placeStart[i + 1]; p++) {
+        const doc = data.places.doc[p];
+        if (doc > 0 && lowerDocs[doc].includes(phrase)) add(i, 'Documentation', oneLine(doc));
+      }
+    }
+  }
+
+  return {
+    load, applyFilters, links, counts, related, callsBetween, isRecursive, visible, follows,
+    kindOf, caption, stripe, fullName, address, ancestors, find, places, text, params, hasPlace, repoOf, childrenOf, hubs, hub, search,
+    get data() { return data; }, get owners() { return owners; }, get between() { return between; },
+    name: i => name[i], owner: i => owner[i], flags: i => flags[i],
+    isContainer: i => Boolean(kindOf(i).container),
+    memberCount: i => { const u = ownerAt[i]; return u < 0 ? 0 : memberStart[u + 1] - memberStart[u] - 1; },
+  };
+})();
+
+// ================================================================ family: who is drawn where
+
+/**
+ * Decides, without touching the page, which cards there are and how they hang together. Draws nodes in families, from the parents on the left to the children on the right; here the caller is the parent.
+ *
+ * Overview: every package or class once. Each one joins the family of the package it belongs to most, families stay small enough to read, and the rest of the links appears when a card is pointed at.
+ * Focus: one symbol in the middle, callers to the left, calls to the right, both sides open further outwards. On each side a symbol is drawn once; another call to it becomes a cross link to that card, so recursion and shared helpers need no copies.
+ */
+const Family = (() => {
+  const makeCard = props => ({
+    key: '', node: -1, items: null, label: '', caption: '', symbol: '', calls: 0,
+    side: 0, depth: 0, parent: null, children: [], isOpen: false,
+    sections: [], x: 0, y: 0, h: CARD.height, band: 0, inner: 0, ...props,
+  });
+
+  // ---------------------------------------------------------------- overview
+
+  function overview() {
+    const { owners, between } = Model;
+    const shown = Uint8Array.from(owners, node => (Model.hasPlace(node) && Model.visible(node) ? 1 : 0));
+    const adopted = adopt(owners, between, shown);
+    const cards = Array.from(owners, (node, u) => (shown[u] ? makeCard({ node, key: `o${node}` }) : null));
+    const links = [];
+    const regions = Model.data.repos.map(repo => ({ title: repo.name, families: [], loose: [] }));
+
+    adopted.forEach((link, u) => {
+      if (link < 0) return;
+      const up = cards[between.from[link]];
+      up.children.push(cards[u]);
+      cards[u].parent = up;
+      links.push({ a: up, b: cards[u] });
+    });
+    cards.forEach((card, u) => {
+      if (!card || card.parent) return;
+      const linked = Object.values(Model.counts(owners[u], true)).some(Boolean);
+      regions[Model.repoOf(card.node)][linked ? 'families' : 'loose'].push(card);
+    });
+
+    const byName = (a, b) => compare(Model.name(a.node), Model.name(b.node));
+    const byCaption = (a, b) => compare(Model.caption(a.node), Model.caption(b.node));
+    cards.forEach(card => card && card.children.sort((a, b) => b.children.length - a.children.length || byName(a, b)));
+    regions.forEach(region => {
+      region.families = region.families.map(card => ({ card, size: size(card) })).sort((a, b) => b.size - a.size || byCaption(a.card, b.card) || byName(a.card, b.card)).map(family => family.card);
+      region.loose.sort((a, b) => byCaption(a, b) || byName(a, b));
+    });
+    return { regions: regions.filter(region => region.families.length + region.loose.length > 0), cards: cards.filter(Boolean), links };
+  }
+
+  const size = card => card.children.reduce((sum, child) => sum + size(child), 1);
+
+  /**
+   * For every owner in the overview the link from its parent, or -1. The strongest links are served first; the number of calls is seen relative to everything the two packages call and are called by, so that a helper joins the package that uses it most and not the busiest one.
+   * A link is skipped if it would close a cycle or make a family too large, too deep or too wide.
+   */
+  function adopt(owners, between, shown) {
+    const count = owners.length;
+    const outTotal = new Float32Array(count);
+    const inTotal = new Float32Array(count);
+    const usable = [];
+    between.to.forEach((v, link) => {
+      const u = between.from[link];
+      if (!shown[u] || !shown[v]) return;
+      outTotal[u] += between.calls[link];
+      inTotal[v] += between.calls[link];
+      if (Model.repoOf(owners[u]) === Model.repoOf(owners[v])) usable.push(link);
+    });
+    const affinity = new Float32Array(between.to.length);
+    usable.forEach(link => { affinity[link] = between.calls[link] / Math.sqrt(outTotal[between.from[link]] * inTotal[between.to[link]]); });
+    usable.sort((a, b) => affinity[b] - affinity[a] || a - b);
+
+    const limit = clamp(Math.round(shown.reduce((sum, value) => sum + value, 0) / 10), OVERVIEW.minMembers, OVERVIEW.maxMembers);
+    const parents = new Int32Array(count).fill(-1);
+    const adopted = new Int32Array(count).fill(-1);
+    const head = Int32Array.from({ length: count }, (_, u) => u);
+    const members = new Uint32Array(count).fill(1);
+    const children = new Uint8Array(count);
+    const levels = new Uint8Array(count).fill(1);
+    const headOf = u => {
+      while (head[u] !== u) u = head[u] = head[head[u]];
+      return u;
+    };
+    usable.forEach(link => {
+      const u = between.from[link];
+      const v = between.to[link];
+      if (parents[v] >= 0 || children[u] >= OVERVIEW.children) return;
+      const top = headOf(u);
+      if (top === v || members[top] + members[v] > limit) return;
+      let depth = 1;
+      for (let up = parents[u]; up >= 0; up = parents[up]) depth++;
+      if (depth + levels[v] > OVERVIEW.levels) return;
+      parents[v] = u;
+      adopted[v] = link;
+      children[u]++;
+      head[v] = top;
+      members[top] += members[v];
+      for (let up = u, below = levels[v] + 1; up >= 0 && levels[up] < below; up = parents[up], below++) levels[up] = below;
+    });
+    return adopted;
+  }
+
+  // ---------------------------------------------------------------- focus
+
+  /**
+   * Cards around `focus`. `open` holds the keys of the opened cards; they are opened in that order, so that opening another card never moves a symbol that is already drawn.
+   * Returns { root, cards, links, cross }. Links run from caller (a) to callee (b); the left and right children of the root are root.sides[-1] and root.sides[1].
+   */
+  function around(focus, byOwner, open) {
+    const root = makeCard({ key: 'focus', node: focus, sides: { '-1': [], 1: [] }, isOpen: { '-1': false, 1: false } });
+    const tree = { root, cards: [root], links: [], cross: [] };
+    for (const side of [-1, 1]) {
+      const placed = new Map([[focus, root]]);
+      const byKey = new Map([[String(side), root]]);
+      let waiting = open.filter(key => key === String(side) || key.startsWith(`${side}:`));
+      for (let before = -1; waiting.length !== before;) {
+        before = waiting.length;
+        waiting = waiting.filter(key => {
+          const card = byKey.get(key);
+          if (!card) return true;
+          expand(card, side, byOwner, tree, placed, byKey);
+          return false;
+        });
+      }
+    }
+    return tree;
+  }
+
+  function expand(card, side, byOwner, tree, placed, byKey) {
+    const isRoot = card === tree.root;
+    const children = isRoot ? card.sides[side] : card.children;
+    if (isRoot) card.isOpen[side] = true;
+    else card.isOpen = true;
+    contents(card, side, byOwner).forEach(entry => {
+      const known = entry.items ? null : placed.get(entry.node);
+      const child = known || makeCard({ ...entry, side, depth: card.depth + 1, parent: card, key: entry.items ? `${isRoot ? side : card.key}:${entry.key}` : `${side}:${entry.node}` });
+      const [a, b] = side > 0 ? [card, child] : [child, card];
+      (known ? tree.cross : tree.links).push({ a, b });
+      if (known) return;
+      if (!entry.items) placed.set(entry.node, child);
+      byKey.set(child.key, child);
+      children.push(child);
+      tree.cards.push(child);
+    });
+  }
+
+  /** What opens beside a card: single symbols, or bundles ({ items }) for long lists. */
+  function contents(card, side, byOwner) {
+    if (card.items) return card.items;
+    const list = Model.links(card.node, side > 0, byOwner);
+    return byOwner ? list.sort((a, b) => compare(Model.name(a.node), Model.name(b.node))) : bundled(list, Model.owner(card.node));
+  }
+
+  function bundled(items, own) {
+    const groups = new Map();
+    items.forEach(item => {
+      const owner = Model.owner(item.node);
+      if (!groups.has(owner)) groups.set(owner, []);
+      groups.get(owner).push(item);
+    });
+    const bundle = items.length > TREE.bundleFrom && groups.size > 1;
+    return [...groups]
+      .sort(([a], [b]) => (b === own) - (a === own) || compare(Model.name(a), Model.name(b)) || a - b)
+      .flatMap(([owner, list]) => {
+        list.sort((a, b) => a.node - b.node);
+        if (!bundle || list.length === 1) return list;
+        return [{ key: `owner ${owner}`, owner, symbol: Model.kindOf(owner).icon, label: Model.name(owner), caption: plural(list.length, 'symbol'), items: list }];
+      });
+  }
+
+  function canOpen(card, side, byOwner) {
+    if (card.items) return true;
+    const counts = Model.counts(card.node, byOwner);
+    return (side > 0 ? counts.out : counts.in) > 0;
+  }
+
+  function firstOpen(focus, byOwner, rows) {
+    let open = ['-1', '1'];
+    for (let depth = 1; depth < TREE.autoDepth; depth++) {
+      for (const side of [-1, 1]) {
+        const level = around(focus, byOwner, open).cards.filter(card => card.side === side && card.depth === depth && !card.items && canOpen(card, side, byOwner));
+        if (level.length === 0 || level.length > rows) continue;
+        const wider = [...open, ...level.map(card => card.key)];
+        if (around(focus, byOwner, wider).cards.filter(card => card.side === side && card.depth === depth + 1).length <= rows) open = wider;
+      }
+    }
+    return open;
+  }
+
+  return { overview, around, firstOpen, canOpen };
+})();
+
+// ================================================================ layout: where the cards go
+
+/**
+ * Pure geometry. Levels are columns of CARD.column px. A family takes the full height of its descendants, which tears neighbours apart once somebody has hundreds of children. Here a card reserves at most CARD.maxBand in its own column, and the children of a column are spread as close to their parents as possible without overlapping or changing order.
+ * The same rule grows the tree to the right, to the left, and the families of the overview.
+ */
+const Layout = (() => {
+  function reserve(card) {
+    if (card.children.length === 0) return (card.band = card.h);
+    card.inner = heightOf(card.children);
+    card.band = clamp(card.inner, card.h, Math.max(card.h, CARD.maxBand)) + CARD.familyGap;
+    return card.band;
+  }
+
+  const heightOf = children => children.reduce((sum, child) => sum + reserve(child) + CARD.gap, -CARD.gap);
+
+  /**
+   * Centres closest to the wanted ones (least squares) that keep the order and the distance: neighbours that would overlap form a group that sits at the mean of their wishes.
+   */
+  function spread(wanted, heights, gap) {
+    const offsets = [];
+    const groups = [];
+    wanted.forEach((centre, i) => {
+      offsets.push(i === 0 ? 0 : offsets[i - 1] + (heights[i - 1] + heights[i]) / 2 + gap);
+      let group = { sum: centre - offsets[i], count: 1 };
+      while (groups.length > 0 && groups[groups.length - 1].sum / groups[groups.length - 1].count > group.sum / group.count) {
+        const last = groups.pop();
+        group = { sum: last.sum + group.sum, count: last.count + group.count };
+      }
+      groups.push(group);
+    });
+    let i = 0;
+    return groups.flatMap(group => Array.from({ length: group.count }, () => group.sum / group.count + offsets[i++]));
+  }
+
+  /** The children of a card as a block. `centre` is where its middle belongs, so that the links of the children are spread evenly around the link of the card. */
+  function siblings(card, children, inner) {
+    const first = children[0];
+    const last = children[children.length - 1];
+    const above = (first.band - first.h) / 2 + CARD.anchor;
+    const below = (last.band + last.h) / 2 - CARD.anchor;
+    return { children, inner, centre: card.y + CARD.anchor + (below - above) / 2 };
+  }
+
+  function grow(card, children, side) {
+    if (children.length === 0) return;
+    let families = [siblings(card, children, heightOf(children))];
+    for (let depth = 1; families.length > 0; depth++) {
+      const centres = spread(families.map(family => family.centre), families.map(family => family.inner), CARD.gap + CARD.familyGap);
+      const next = [];
+      families.forEach((family, i) => {
+        let top = centres[i] - family.inner / 2;
+        family.children.forEach(child => {
+          child.x = card.x + side * depth * CARD.column;
+          child.y = top + (child.band - child.h) / 2;
+          top += child.band + CARD.gap;
+          if (child.children.length > 0) next.push(siblings(child, child.children, child.inner));
+        });
+      });
+      families = next;
+    }
+  }
+
+  function twoWay(root) {
+    root.x = 0;
+    root.y = -CARD.anchor;
+    for (const side of [-1, 1]) grow(root, root.sides[side], side);
+  }
+
+  function block(root) {
+    root.x = root.y = 0;
+    reserve(root);
+    grow(root, root.children, 1);
+    const columns = [];
+    const cards = [];
+    const visit = card => {
+      const column = Math.round(card.x / CARD.column);
+      const extent = columns[column] || (columns[column] = { top: Infinity, bottom: -Infinity });
+      extent.top = Math.min(extent.top, card.y);
+      extent.bottom = Math.max(extent.bottom, card.y + card.h);
+      cards.push(card);
+      card.children.forEach(visit);
+    };
+    visit(root);
+    const top = Math.min(...columns.map(extent => extent.top));
+    return { cards, top, columns: columns.map(extent => ({ top: extent.top - top, bottom: extent.bottom - top })) };
+  }
+
+  function pack(blocks, width) {
+    const floor = new Float64Array(width);
+    const places = blocks.map(({ columns }) => {
+      let best = null;
+      for (let column = 0; column + columns.length <= width; column++) {
+        let y = 0;
+        for (let c = 0; c < columns.length; c++) y = Math.max(y, floor[column + c] - columns[c].top);
+        if (!best || y < best.y - 1) best = { column, y };
+      }
+      columns.forEach((extent, c) => { floor[best.column + c] = best.y + extent.bottom + OVERVIEW.gap; });
+      return best;
+    });
+    return { places, height: floor.reduce((max, y) => Math.max(max, y), OVERVIEW.gap) - OVERVIEW.gap };
+  }
+
+  /** Families of one repo in a grid of the given shape (width / height). The cards without links go below; they do not count for the shape, because the overview opens on the families. */
+  function region({ families, loose }, viewport) {
+    const shape = viewport.width / viewport.height;
+    const blocks = families.map(block);
+    const widest = blocks.reduce((max, { columns }) => Math.max(max, columns.length), 1);
+    const rowHeight = loose.reduce((max, card) => Math.max(max, card.h), CARD.height) + CARD.gap;
+    const height = blocks.length > 0 ? blocks.reduce((sum, { columns }) => sum + columns.reduce((part, extent) => part + extent.bottom - extent.top + OVERVIEW.gap, 0), 0) : loose.length * rowHeight;
+    let best = null;
+    for (const stretch of [0.75, 0.9, 1.05, 1.2, 1.4, 1.65]) {
+      const width = Math.max(widest, Math.round(Math.sqrt(height * CARD.column * shape) / CARD.column * stretch));
+      const packed = pack(blocks, width);
+      const zoom = Math.min(1, viewport.width / (width * CARD.column), viewport.height / (packed.height || Math.ceil(loose.length / width) * rowHeight));
+      if (!best || zoom > best.zoom) best = { ...packed, width, zoom };
+    }
+    blocks.forEach(({ cards, top }, i) => cards.forEach(card => {
+      card.x += best.places[i].column * CARD.column;
+      card.y += best.places[i].y - top;
+    }));
+    const room = OVERVIEW.titleRoom / best.zoom;
+    const looseTop = blocks.length > 0 ? best.height + room : 0;
+    const rows = Math.ceil(loose.length / best.width);
+    loose.forEach((card, i) => {
+      card.x = Math.floor(i / rows) * CARD.column;
+      card.y = looseTop + (i % rows) * rowHeight;
+    });
+    return {
+      width: best.width * CARD.column - (CARD.column - CARD.width),
+      height: loose.length > 0 ? looseTop + rows * rowHeight : best.height,
+      familyHeight: blocks.length > 0 ? best.height : rows * rowHeight,
+      looseTop: loose.length > 0 && blocks.length > 0 ? looseTop : null,
+      room,
+    };
+  }
+
+  function overview(regions, viewport) {
+    const sizes = regions.map(entry => region(entry, viewport));
+    const head = regions.length > 1 ? OVERVIEW.titleRoom / Math.min(1, viewport.width / sizes.reduce((sum, size) => sum + size.width, 0)) : 0;
+    const order = sizes.map((_, i) => i).sort((a, b) => sizes[b].height - sizes[a].height);
+    const total = sizes.reduce((sum, size) => sum + size.width + OVERVIEW.regionGap, 0);
+    const widest = Math.max(...sizes.map(size => size.width));
+    let best = null;
+    for (let step = 0; step <= 24; step++) {
+      const limit = widest + (total - widest) * step / 24;
+      const places = [];
+      let x = 0, y = 0, row = 0, width = 0;
+      order.forEach(i => {
+        if (x > 0 && x + sizes[i].width > limit) { x = 0; y += row + OVERVIEW.regionGap; row = 0; }
+        places[i] = { x, y: y + head };
+        x += sizes[i].width + OVERVIEW.regionGap;
+        width = Math.max(width, x - OVERVIEW.regionGap);
+        row = Math.max(row, sizes[i].height + head);
+      });
+      const fit = Math.min(viewport.width / width, viewport.height / (y + row));
+      if (!best || fit > best.fit) best = { fit, places };
+    }
+    regions.forEach((entry, i) => {
+      const { x, y } = best.places[i];
+      const move = card => { card.x += x; card.y += y; card.children.forEach(move); };
+      entry.families.forEach(move);
+      entry.loose.forEach(move);
+    });
+    return sizes.map((size, i) => ({ ...size, ...best.places[i], room: Math.max(size.room, head) }));
+  }
+
+  return { twoWay, overview, spread };
+})();
+
+// ================================================================ tree: drawing the scene
+
+/**
+ * A scene is a set of placed cards with their links. At reading size the cards in view are elements in #tree-layer; zoomed out they are painted on the canvas that also holds the lines. Nothing outside the view is touched, so the size of the graph does not matter.
+ */
+const Tree = (() => {
+  const canvas = $('#link-layer');
+  const ctx = canvas.getContext('2d');
+  const layer = $('#tree-layer');
+  const template = document.createElement('template');
+  const mounted = new Map();
+  let scene = compose({ cards: [], links: [] });
+  let hot = null;
+  let hotLinks = [];
+
+  // ---------------------------------------------------------------- scenes
+
+  function compose({ cards, links, cross = [], root = null, titles = [], byOwner = true, start = null, details = [] }) {
+    const columns = new Map();
+    const byNode = new Map();
+    const bounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+    cards.forEach(card => {
+      const column = Math.round(card.x / CARD.column);
+      if (!columns.has(column)) columns.set(column, []);
+      columns.get(column).push(card);
+      if (!card.items && (!byNode.has(card.node) || card === root)) byNode.set(card.node, card);
+      bounds.x0 = Math.min(bounds.x0, card.x);
+      bounds.x1 = Math.max(bounds.x1, card.x + CARD.width);
+      bounds.y0 = Math.min(bounds.y0, card.y);
+      bounds.y1 = Math.max(bounds.y1, card.y + card.h);
+    });
+    columns.forEach(list => list.sort((a, b) => a.y - b.y));
+    if (cards.length === 0) Object.assign(bounds, { x0: 0, y0: 0, x1: CARD.width, y1: CARD.height });
+    return { cards, links, cross, root, titles, byOwner, details, columns, byNode, bounds, start: start || bounds, landmarks: null };
+  }
+
+  function overviewScene(viewport) {
+    const { regions, cards, links } = Family.overview();
+    const titles = [];
+    if (regions.length === 0) return compose({ cards, links });
+    const start = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+    Layout.overview(regions, viewport).forEach((place, i) => {
+      if (regions.length > 1) titles.push({ x: place.x, y: place.y, room: place.room, text: regions[i].title, strong: true });
+      if (place.looseTop !== null) titles.push({ x: place.x, y: place.y + place.looseTop, room: place.room, text: `Not connected (${num(regions[i].loose.length)})` });
+      start.x0 = Math.min(start.x0, place.x);
+      start.y0 = Math.min(start.y0, place.y);
+      start.x1 = Math.max(start.x1, place.x + place.width);
+      start.y1 = Math.max(start.y1, place.y + place.familyHeight);
+    });
+    return compose({ cards, links, titles, start });
+  }
+
+  function focusScene(focus, open) {
+    const byOwner = Model.isContainer(focus);
+    const tree = Family.around(focus, byOwner, open);
+    const details = DETAILS.filter(column => tree.cards.some(card => sectionOf(card, column)));
+    tree.cards.forEach(addSections);
+    Layout.twoWay(tree.root);
+    return compose({ ...tree, byOwner, details });
+  }
+
+  /** What a card can show below its name: all parameters, one per line, or the start of the documentation. The layout needs the number of lines before anything is rendered. */
+  function sectionOf(card, column) {
+    if (card.items) return null;
+    if (column === 'params') {
+      const lines = Model.params(card.node).flatMap(line => wrapped(line, CARD.text, FONTS.small));
+      return lines.length > 0 ? { column, text: lines.join('\n'), lines: lines.length } : null;
+    }
+    const text = Model.text(card.node, column);
+    return text ? { column, text, lines: textWidth(text, FONTS.small) > CARD.text ? 2 : 1 } : null;
+  }
+
+  function addSections(card) {
+    card.sections = DETAILS.filter(column => state.details[column]).map(column => sectionOf(card, column)).filter(Boolean);
+    card.h = card.sections.reduce((height, section) => height + CARD.section + section.lines * CARD.line, CARD.height);
+  }
+
+  function show(next) {
+    scene = next;
+    layer.textContent = '';
+    mounted.clear();
+    hot = null;
+    hotLinks = [];
+  }
+
+  function dress(card) {
+    if (card.fill) return card;
+    if (card.items) {
+      card.stripe = stripeColor(Model.name(card.owner));
+      card.fill = '#f9fafb';
+      return card;
+    }
+    const kind = Model.kindOf(card.node);
+    card.label = Model.name(card.node);
+    card.caption = Model.caption(card.node);
+    card.symbol = kind.icon;
+    card.stripe = Model.stripe(card.node);
+    card.fill = tint(kind.color);
+    return card;
+  }
+
+  // ---------------------------------------------------------------- cards as elements
+
+  function cardHtml(card) {
+    dress(card);
+    const classes = ['card'];
+    if (card === scene.root) classes.push('is-focus');
+    if (card.items) classes.push('is-bundle');
+    else if (!Model.hasPlace(card.node)) classes.push('is-outside');
+    const extra = card.sections.map(({ column, text, lines }) => (column === 'params'
+      ? `<div class="card-extra is-params">${esc(text)}</div>`
+      : `<div class="card-extra comment"><div style="-webkit-line-clamp:${lines}">${esc(text)}</div></div>`)).join('');
+    return `<div class="${classes.join(' ')}" style="left:${card.x}px;top:${card.y}px;height:${card.h}px;border-left-color:${card.stripe};background-color:${card.fill}">`
+      + `<div class="card-head"><span class="card-title">${esc(card.caption)}</span><span class="card-badges">${badgesHtml(card)}${icon(card.symbol)}</span></div>`
+      + `<div class="card-name">${esc(card.label)}</div>`
+      + `<div class="card-info">${card.items ? `<span class="preview">${esc(preview(card))}</span>` : infoHtml(card)}</div>`
+      + `${extra}${togglesHtml(card)}</div>`;
+  }
+
+  const preview = card => card.items.slice(0, 6).map(item => Model.name(item.node)).join(', ');
+
+  function badgesHtml(card) {
+    if (card.items) return '';
+    const flags = Model.data.flags.filter(flag => flag.icon && Model.flags(card.node) & flag.bit && Model.hasPlace(card.node)).map(flag => icon(flag.icon));
+    if (Model.isRecursive(card.node)) flags.push(icon('repeat'));
+    return flags.join('');
+  }
+
+  function infoHtml(card) {
+    const counts = Model.counts(card.node, scene.byOwner);
+    const cell = (cls, name, count) => `<span>${icon(name, cls)}${num(count)}</span>`;
+    let last = '<span></span>';
+    if (Model.isContainer(card.node)) last = Model.memberCount(card.node) > 0 ? `<span>${plural(Model.memberCount(card.node), 'symbol')}</span>` : last;
+    else if (Model.hasPlace(card.node)) {
+      const [place] = Model.places(card.node);
+      last = `<span class="card-open" data-place="${place.index}" title="${esc(openTitle(place))}">${esc(place.extension)}:${place.line}</span>`;
+    }
+    return cell('in', 'sign-in', counts.in) + cell('out', 'sign-out', counts.out) + last;
+  }
+
+  function togglesHtml(card) {
+    if (!scene.root) return '';
+    const isRoot = card === scene.root;
+    return (isRoot ? [-1, 1] : [card.side]).filter(side => Family.canOpen(card, side, scene.byOwner)).map(side => {
+      const open = isRoot ? card.isOpen[side] : card.isOpen;
+      return `<button class="card-toggle ${side < 0 ? 'is-left' : 'is-right'}" data-toggle="${esc(isRoot ? side : card.key)}" title="${open ? 'Collapse' : 'Expand'}">${icon(open ? 'minus' : 'plus')}</button>`;
+    }).join('');
+  }
+
+  function mount(cards) {
+    const wanted = new Set(cards);
+    mounted.forEach((el, card) => {
+      if (wanted.has(card)) return;
+      el.remove();
+      mounted.delete(card);
+    });
+    const fresh = cards.filter(card => !mounted.has(card));
+    if (fresh.length === 0) return;
+    template.innerHTML = fresh.map(cardHtml).join('');
+    Array.from(template.content.children).forEach((el, i) => {
+      el.card = fresh[i];
+      mounted.set(fresh[i], el);
+    });
+    layer.append(template.content);
+  }
+
+  // ---------------------------------------------------------------- painting
+
+  function firstBelow(list, y) {
+    let low = 0, high = list.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (list[middle].y + list[middle].h < y) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  }
+
+  function cardsIn(view) {
+    const found = [];
+    for (let column = Math.floor((view.x0 - CARD.width) / CARD.column); column <= Math.floor(view.x1 / CARD.column); column++) {
+      const list = scene.columns.get(column);
+      if (!list) continue;
+      for (let i = firstBelow(list, view.y0); i < list.length && list[i].y <= view.y1; i++) found.push(list[i]);
+    }
+    return found;
+  }
+
+  function hit(x, y) {
+    const list = scene.columns.get(Math.floor(x / CARD.column));
+    const card = list && list[firstBelow(list, y)];
+    return card && y >= card.y && x - card.x <= CARD.width ? card : null;
+  }
+
+  /** From the caller to the called card. If that is not further right, the line leaves on the free side and runs back behind the cards. */
+  function trace(a, b) {
+    const ya = a.y + CARD.anchor;
+    const yb = b.y + CARD.anchor;
+    let xa = a.x + CARD.width, xb = b.x, pull;
+    if (b.x > a.x) {
+      pull = Math.max(30, (xb - xa) / 2);
+      ctx.moveTo(xa, ya);
+      ctx.bezierCurveTo(xa + pull, ya, xb - pull, yb, xb, yb);
+    } else if (b.x === a.x) {
+      xb = xa;
+      ctx.moveTo(xa, ya);
+      ctx.bezierCurveTo(xa + 44, ya, xb + 44, yb, xb, yb);
+    } else {
+      xa = a.x;
+      xb = b.x + CARD.width;
+      pull = Math.max(30, (xa - xb) / 2);
+      ctx.moveTo(xa, ya);
+      ctx.bezierCurveTo(xa - pull, ya, xb + pull, yb, xb, yb);
+    }
+  }
+
+  function arrow(a, b) {
+    const y = b.y + CARD.anchor;
+    const x = b.x > a.x ? b.x : b.x + CARD.width;
+    const back = b.x > a.x ? -8 : 8;
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + back, y - 5);
+    ctx.lineTo(x + back, y + 5);
+    ctx.closePath();
+  }
+
+  function touches(view, { a, b }) {
+    const ya = a.y + CARD.anchor, yb = b.y + CARD.anchor;
+    return Math.max(ya, yb) >= view.y0 && Math.min(ya, yb) <= view.y1 && Math.max(a.x, b.x) + CARD.width + 40 >= view.x0 && Math.min(a.x, b.x) <= view.x1;
+  }
+
+  function strokeLinks(links, color, width) {
+    if (links.length === 0) return;
+    ctx.beginPath();
+    links.forEach(({ a, b }) => trace(a, b));
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+  }
+
+  function paintLinks(view, z) {
+    const near = [], away = []; // away: one of the two cards is outside the view
+    const inside = card => card.y + card.h >= view.y0 && card.y <= view.y1 && card.x + CARD.width >= view.x0 && card.x <= view.x1;
+    scene.links.forEach(link => { if (touches(view, link)) (inside(link.a) && inside(link.b) ? near : away).push(link); });
+    const width = Math.max(near.length > 150 ? 1.2 : 2, 0.8 / z);
+    const alpha = z < ZOOM.readable ? 0.55 : 1;
+    const faint = away.length > TREE.fadeFrom;
+    ctx.globalAlpha = faint ? alpha * Math.max(0.08, TREE.fadeFrom / away.length * 0.5) : alpha;
+    strokeLinks(away, COLORS.link, faint ? 1.2 : width);
+    ctx.globalAlpha = alpha;
+    strokeLinks(near, COLORS.link, width);
+    if (scene.cross.length > 0 && scene.cross.length <= TREE.crossLimit) paintArrows(scene.cross.filter(link => touches(view, link)), COLORS.cross, Math.max(1.2, 0.6 / z));
+    ctx.globalAlpha = 1;
+    if (!hot) return;
+    const lines = hotLinks.filter(link => touches(view, link));
+    for (const color of [COLORS.in, COLORS.out]) {
+      const group = lines.filter(link => link.color === color);
+      ctx.globalAlpha = group.length > 60 ? 0.6 : 1;
+      strokeLinks(group.filter(link => !link.cross), color, Math.max(group.length > 60 ? 1.6 : 3, 1.6 / z));
+      paintArrows(group.filter(link => link.cross), color, Math.max(group.length > 60 ? 1.6 : 3, 1.6 / z));
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function paintArrows(links, color, width) {
+    strokeLinks(links, color, width);
+    if (links.length === 0 || Canvas.camera.z < ZOOM.names) return;
+    ctx.beginPath();
+    links.forEach(({ a, b }) => arrow(a, b));
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+
+  function paintCards(cards, z) {
+    const stripe = Math.max(6, 2.5 / z);
+    const detailed = z >= 0.12 && cards.length < 6000;
+    cards.forEach(card => {
+      dress(card);
+      ctx.fillStyle = card.fill;
+      ctx.fillRect(card.x, card.y, CARD.width, card.h);
+      ctx.fillStyle = card.stripe;
+      ctx.fillRect(card.x, card.y, stripe, card.h);
+    });
+    if (detailed) {
+      ctx.strokeStyle = COLORS.border;
+      ctx.lineWidth = 1 / z;
+      ctx.beginPath();
+      cards.forEach(card => ctx.rect(card.x, card.y, CARD.width, card.h));
+      ctx.stroke();
+    }
+    if (z >= ZOOM.names) {
+      ctx.fillStyle = COLORS.name;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      cards.forEach(card => {
+        const size = clamp(Math.floor(14 * (CARD.text - 6) / textWidth(card.label, FONTS.name)), 14, 22);
+        ctx.font = `700 ${size}px ${SANS}`;
+        ctx.fillText(card.label, card.x + stripe + 8, card.y + CARD.anchor, CARD.width - stripe - 14);
+      });
+    }
+    const marked = scene.root || hot;
+    if (marked) {
+      ctx.strokeStyle = COLORS.out;
+      ctx.lineWidth = Math.max(3, 2 / z);
+      ctx.strokeRect(marked.x, marked.y, CARD.width, marked.h);
+    }
+  }
+
+  function paintLabels(view, z) {
+    if (!scene.landmarks) {
+      const weight = card => { const counts = Model.counts(card.node, scene.byOwner); return counts.in * 2 + counts.out; };
+      scene.landmarks = scene.cards.filter(card => !card.items).map(card => ({ card, weight: card === scene.root ? Infinity : weight(card) })).filter(entry => entry.weight > 1).sort((a, b) => b.weight - a.weight).slice(0, 600).map(entry => entry.card);
+    }
+    const taken = [];
+    ctx.font = `700 ${11 / z}px ${SANS}`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+    for (const card of scene.landmarks) {
+      if (taken.length >= ZOOM.maxLabels) break;
+      const x = card.x + CARD.width / 2;
+      const y = card.y + CARD.anchor;
+      if (x < view.x0 || x > view.x1 || y < view.y0 || y > view.y1) continue;
+      const half = (textWidth(Model.name(card.node), FONTS.label) / 2 + 6) / z;
+      const box = { x0: x - half, x1: x + half, y0: y - 9 / z, y1: y + 9 / z };
+      const room = 22 / z;
+      if (taken.some(other => box.x0 < other.x1 + room && box.x1 > other.x0 - room && box.y0 < other.y1 + room && box.y1 > other.y0 - room)) continue;
+      taken.push(box);
+      ctx.beginPath();
+      ctx.roundRect(box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0, 5 / z);
+      ctx.fillStyle = 'rgb(255 255 255 / .92)';
+      ctx.fill();
+      ctx.lineWidth = 1 / z;
+      ctx.strokeStyle = Model.stripe(card.node);
+      ctx.stroke();
+      ctx.fillStyle = COLORS.name;
+      ctx.fillText(Model.name(card.node), x, y);
+    }
+  }
+
+  function paintTitles(z) {
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
+    scene.titles.forEach(title => {
+      const size = Math.min(OVERVIEW.titleSize / z, title.room * 0.55);
+      ctx.font = `700 ${size}px ${SANS}`;
+      ctx.fillStyle = title.strong ? COLORS.name : COLORS.muted;
+      ctx.fillText(title.text, title.x, title.y - size * 0.6);
+    });
+  }
+
+  function paint() {
+    const { width, height } = Canvas.size;
+    const { x, y, z } = Canvas.camera;
+    const ratio = canvas.width / width;
+    // Whole device pixels keep the text of the cards sharp.
+    const shiftX = Math.round(-x * z * ratio) / ratio;
+    const shiftY = Math.round(-y * z * ratio) / ratio;
+    const view = { x0: x, y0: y, x1: x + width / z, y1: y + height / z };
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(ratio * z, 0, 0, ratio * z, shiftX * ratio, shiftY * ratio);
+    paintLinks(view, z);
+
+    const cards = cardsIn(view);
+    const asElements = z >= ZOOM.readable && cards.length <= ZOOM.maxElements;
+    layer.style.transform = `translate(${shiftX}px, ${shiftY}px) scale(${z})`;
+    if (asElements) {
+      mount(cards);
+    } else {
+      if (mounted.size > 0) mount([]);
+      paintCards(cards, z);
+      if (z < ZOOM.labels) paintLabels(view, z);
+    }
+    paintTitles(z);
+  }
+
+  // ---------------------------------------------------------------- pointer
+
+  function connections(card) {
+    if (!scene.root) {
+      return [true, false].flatMap(out => Model.links(card.node, out, true).map(({ node }) => scene.byNode.get(node)).filter(Boolean)
+        .map(other => ({ a: out ? card : other, b: out ? other : card, color: out ? COLORS.out : COLORS.in, cross: true })));
+    }
+    const color = link => (link.a === card ? COLORS.out : COLORS.in);
+    const list = scene.links.filter(link => link.a === card || link.b === card).map(link => ({ ...link, color: color(link) }));
+    list.push(...scene.cross.filter(link => link.a === card || link.b === card).map(link => ({ ...link, color: color(link), cross: true })));
+    for (let step = card.parent; step && step.parent; step = step.parent) {
+      list.push(step.side > 0 ? { a: step.parent, b: step, color: COLORS.in } : { a: step, b: step.parent, color: COLORS.out });
+    }
+    return list;
+  }
+
+  function point(card) {
+    if (card === hot) return false;
+    hot = card;
+    hotLinks = card ? connections(card) : [];
+    return true;
+  }
+
+  const centre = card => ({ x: card.x + CARD.width / 2, y: card.y + CARD.anchor });
+  const byKey = key => (key === '-1' || key === '1' ? scene.root : scene.cards.find(card => card.key === key));
+
+  return { overviewScene, focusScene, show, paint, hit, point, dress, centre, byKey, get scene() { return scene; } };
+})();
+
+// ================================================================ canvas: camera, zoom, pan, minimap
+
+/** Like a map app: wheel and pinch zoom in proportion to the movement, dragging pans. camera.x and camera.y are the tree coordinates of the top left corner. */
+const Canvas = (() => {
+  const viewport = $('#viewport');
+  const canvas = $('#link-layer');
+  const minimap = $('#minimap');
+  const camera = { x: 0, y: 0, z: 1 };
+  let size = { width: 1, height: 1 };
+  let frame = 0;
+  let animation = 0;
+  let lowest = ZOOM.min;
+  let map = null; // minimap: { scale, x, y }
+
+  function measure() {
+    size = { width: Math.max(1, viewport.clientWidth), height: Math.max(1, viewport.clientHeight) };
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.round(size.width * ratio);
+    const height = Math.round(size.height * ratio);
+    if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
+  }
+
+  function repaint() {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      Tree.paint();
+      showViewfinder();
+    });
+  }
+
+  // ---------------------------------------------------------------- camera
+
+  function jump(target) {
+    const { x0, y0, x1, y1 } = Tree.scene.bounds;
+    camera.z = clamp(target.z, lowest, ZOOM.max);
+    const width = size.width / camera.z;
+    const height = size.height / camera.z;
+    camera.x = clamp(target.x, x0 - width * 0.75, x1 - width * 0.25);
+    camera.y = clamp(target.y, y0 - height * 0.75, y1 - height * 0.25);
+    const label = `${Math.round(camera.z * 100)}%`;
+    $$('.zoom-reset-btn').forEach(el => { if (el.textContent !== label) el.textContent = label; });
+    repaint();
+  }
+
+  function stop() {
+    cancelAnimationFrame(animation);
+    animation = 0;
+  }
+
+  function move(target) {
+    stop();
+    jump(target);
+  }
+
+  function glide(target) {
+    stop();
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { jump(target); return; }
+    const from = { ...camera };
+    const anchor = { x: target.x + size.width / 2 / target.z, y: target.y + size.height / 2 / target.z };
+    const on = (state, axis) => (anchor[axis] - state[axis]) * state.z;
+    const begin = performance.now();
+    const step = now => {
+      const progress = clamp((now - begin) / ANIMATION_MS, 0, 1);
+      const eased = 1 - (1 - progress) ** 3;
+      const z = from.z * (target.z / from.z) ** eased;
+      const along = axis => anchor[axis] - (on(from, axis) + (on(target, axis) - on(from, axis)) * eased) / z;
+      jump({ x: along('x'), y: along('y'), z });
+      animation = progress < 1 ? requestAnimationFrame(step) : 0;
+    };
+    animation = requestAnimationFrame(step);
+  }
+
+  function aim(point, z = camera.z, at = { x: size.width / 2, y: size.height / 2 }) {
+    return { x: point.x - at.x / z, y: point.y - at.y / z, z };
+  }
+
+  const project = point => ({ x: (point.x - camera.x) * camera.z, y: (point.y - camera.y) * camera.z });
+  const unproject = (x, y) => ({ x: camera.x + x / camera.z, y: camera.y + y / camera.z });
+
+  function zoomAt(z, x = size.width / 2, y = size.height / 2) {
+    const next = clamp(Math.round(z * 1000) / 1000, lowest, ZOOM.max);
+    move(aim(unproject(x, y), next, { x, y }));
+  }
+
+  function zoomStep(direction) {
+    const step = camera.z < 0.2 || (camera.z <= 0.2 && direction < 0) ? 0.02 : ZOOM.step;
+    zoomAt((direction > 0 ? Math.floor(camera.z / step + 1e-6) + 1 : Math.ceil(camera.z / step - 1e-6) - 1) * step);
+  }
+
+  function fitting({ x0, y0, x1, y1 } = Tree.scene.bounds) {
+    const margin = { x: 32, top: 32, bottom: 72 };
+    const z = Math.min(1, (size.width - 2 * margin.x) / (x1 - x0), (size.height - margin.top - margin.bottom) / (y1 - y0));
+    return aim({ x: (x0 + x1) / 2, y: (y0 + y1) / 2 }, Math.max(z, 0.005), { x: size.width / 2, y: (size.height + margin.top - margin.bottom) / 2 });
+  }
+
+  /** Camera for a new focus: as much of the tree as possible at reading size, with the focus in the middle where the tree is larger than the screen. */
+  function framing() {
+    const { bounds, root } = Tree.scene;
+    const all = fitting().z;
+    const beside = (size.width - 64) / (bounds.x1 - bounds.x0);
+    const z = all >= 0.75 ? all : clamp(beside, Math.min(0.75, size.width / (CARD.column * 1.2)), 1);
+    const middle = Tree.centre(root);
+    const width = (bounds.x1 - bounds.x0) * z;
+    const height = (bounds.y1 - bounds.y0) * z;
+    return aim({
+      x: width <= size.width - 40 ? (bounds.x0 + bounds.x1) / 2 : middle.x,
+      y: height <= size.height - 100 ? (bounds.y0 + bounds.y1) / 2 : middle.y,
+    }, z, { x: size.width / 2, y: size.height / 2 - 20 });
+  }
+
+  function wheelFactor(e) {
+    const pixels = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? size.height : 1);
+    if (pixels === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return 1;
+    return clamp(Math.exp(-pixels * (e.ctrlKey ? ZOOM.pinchSensitivity : ZOOM.wheelSensitivity)), 1 / ZOOM.maxWheelFactor, ZOOM.maxWheelFactor);
+  }
+
+  // ---------------------------------------------------------------- minimap
+
+  function buildMinimap() {
+    const { cards, bounds } = Tree.scene;
+    lowest = Math.min(ZOOM.min, fitting().z * 0.7);
+    minimap.hidden = cards.length < 2;
+    if (minimap.hidden) return;
+    const picture = minimap.querySelector('canvas');
+    const width = minimap.clientWidth;
+    const height = minimap.clientHeight;
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    picture.width = width * ratio;
+    picture.height = height * ratio;
+    const scale = Math.min(width / (bounds.x1 - bounds.x0 + 80), height / (bounds.y1 - bounds.y0 + 80));
+    map = { scale, x: (bounds.x0 + bounds.x1) / 2 - width / 2 / scale, y: (bounds.y0 + bounds.y1) / 2 - height / 2 / scale };
+    const context = picture.getContext('2d');
+    context.scale(ratio, ratio);
+    cards.forEach(card => {
+      context.fillStyle = Tree.dress(card).stripe;
+      context.fillRect((card.x - map.x) * scale, (card.y - map.y) * scale, Math.max(CARD.width * scale, 2), Math.max(card.h * scale, 1));
+    });
+  }
+
+  function showViewfinder() {
+    if (minimap.hidden || !map) return;
+    Object.assign($('#minimap-viewfinder').style, {
+      left: `${(camera.x - map.x) * map.scale}px`, top: `${(camera.y - map.y) * map.scale}px`,
+      width: `${size.width / camera.z * map.scale}px`, height: `${size.height / camera.z * map.scale}px`,
+    });
+  }
+
+  function bindMinimap() {
+    const centreOn = e => {
+      const box = minimap.getBoundingClientRect();
+      move(aim({ x: map.x + (e.clientX - box.left) / map.scale, y: map.y + (e.clientY - box.top) / map.scale }));
+    };
+    minimap.addEventListener('pointerdown', e => {
+      minimap.setPointerCapture(e.pointerId);
+      centreOn(e);
+    });
+    minimap.addEventListener('pointermove', e => { if (minimap.hasPointerCapture(e.pointerId)) centreOn(e); });
+    minimap.addEventListener('wheel', e => {
+      e.preventDefault();
+      centreOn(e);
+      zoomAt(camera.z * wheelFactor(e));
+    }, { passive: false });
+  }
+
+  // ---------------------------------------------------------------- pointer
+
+  const local = e => {
+    const box = viewport.getBoundingClientRect();
+    return { x: e.clientX - box.left, y: e.clientY - box.top };
+  };
+
+  function cardAt(e) {
+    const at = local(e);
+    const point = unproject(at.x, at.y);
+    const el = e.target.closest ? e.target.closest('.card') : null;
+    return el ? el.card : Tree.hit(point.x, point.y);
+  }
+
+  function bind({ onClick, onPoint }) {
+    const pointers = new Map();
+    let start = null; // { x, y, camera, distance, dragged }
+
+    const restart = () => {
+      const list = [...pointers.values()];
+      if (list.length === 0) { start = null; return; }
+      const middle = { x: (list[0].x + list[list.length - 1].x) / 2, y: (list[0].y + list[list.length - 1].y) / 2 };
+      start = { ...middle, camera: { ...camera }, distance: list.length > 1 ? Math.hypot(list[0].x - list[1].x, list[0].y - list[1].y) : 0, dragged: start ? start.dragged || list.length > 1 : false };
+    };
+
+    viewport.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      stop();
+      pointers.set(e.pointerId, local(e));
+      restart();
+    });
+    viewport.addEventListener('pointermove', e => {
+      if (!pointers.has(e.pointerId)) {
+        if (e.pointerType === 'mouse') onPoint(cardAt(e), e);
+        return;
+      }
+      pointers.set(e.pointerId, local(e));
+      const list = [...pointers.values()];
+      const middle = { x: (list[0].x + list[list.length - 1].x) / 2, y: (list[0].y + list[list.length - 1].y) / 2 };
+      if (!start.dragged && Math.hypot(middle.x - start.x, middle.y - start.y) <= DRAG_THRESHOLD) return;
+      if (!start.dragged) {
+        start.dragged = true;
+        viewport.setPointerCapture(e.pointerId);
+        viewport.classList.add('is-dragging');
+        onPoint(null, e);
+      }
+      const z = list.length > 1 && start.distance > 0 ? start.camera.z * Math.hypot(list[0].x - list[1].x, list[0].y - list[1].y) / start.distance : start.camera.z;
+      const fixed = { x: start.camera.x + start.x / start.camera.z, y: start.camera.y + start.y / start.camera.z };
+      jump(aim(fixed, clamp(z, lowest, ZOOM.max), middle));
+    });
+    const release = e => {
+      if (!pointers.delete(e.pointerId)) return;
+      const { dragged } = start;
+      if (pointers.size > 0) { restart(); return; }
+      start = null;
+      viewport.classList.remove('is-dragging');
+      if (!dragged && e.type === 'pointerup') onClick(cardAt(e), e.target);
+    };
+    viewport.addEventListener('pointerup', release);
+    viewport.addEventListener('pointercancel', release);
+    viewport.addEventListener('pointerleave', e => { if (pointers.size === 0) onPoint(null, e); });
+    viewport.addEventListener('wheel', e => {
+      e.preventDefault();
+      const factor = wheelFactor(e);
+      if (factor === 1) return;
+      const at = local(e);
+      onPoint(null, e);
+      zoomAt(camera.z * factor, at.x, at.y);
+    }, { passive: false });
+
+    // Safari on macOS reports trackpad pinches as gesture events with a total scale.
+    let gesture = null;
+    viewport.addEventListener('gesturestart', e => { e.preventDefault(); gesture = camera.z; });
+    viewport.addEventListener('gesturechange', e => {
+      e.preventDefault();
+      const at = local(e);
+      zoomAt(gesture * e.scale, at.x, at.y);
+    });
+    viewport.addEventListener('gestureend', e => e.preventDefault());
+
+    $$('.zoom-in-btn').forEach(el => el.addEventListener('click', () => zoomStep(1)));
+    $$('.zoom-out-btn').forEach(el => el.addEventListener('click', () => zoomStep(-1)));
+    $$('.zoom-reset-btn').forEach(el => el.addEventListener('click', () => zoomAt(1)));
+    $$('.zoom-fit-btn').forEach(el => el.addEventListener('click', () => glide(fitting())));
+    bindMinimap();
+    new ResizeObserver(() => { measure(); repaint(); }).observe(viewport);
+  }
+
+  return { bind, measure, repaint, move, glide, aim, project, fitting, framing, zoomStep, buildMinimap, camera, get size() { return size; } };
+})();
+
+// ================================================================ panel: details of the focus
+
+const Panel = (() => {
+  const LIMIT = 12;
+  const body = $('#panel-body');
+  let node = -1;
+  let filter = '';
+  let full = new Set();
+
+  function show(next) {
+    if (next !== node) {
+      filter = '';
+      full = new Set();
+    }
+    node = next;
+    render();
+    body.scrollTop = 0;
+  }
+
+  function toggle(visible) {
+    $('#panel').hidden = !visible;
+    Canvas.measure();
+  }
+
+  function render() {
+    if (node < 0) return;
+    const kind = Model.kindOf(node);
+    const flags = Model.data.flags.filter(flag => Model.flags(node) & flag.bit && Model.hasPlace(node));
+    const params = Model.params(node);
+    const docs = [...new Set(Model.places(node).map(place => place.doc).filter(Boolean))];
+    const badges = [`<span class="badge">${esc(kind.label)}</span>`, ...Model.places(node).map(fileHtml), ...flags.map(flag => `<span class="badge">${icon(flag.icon)}${esc(flag.label)}</span>`)];
+    if (Model.isRecursive(node)) badges.push(`<span class="badge">${icon('repeat')}Calls itself</span>`);
+    body.innerHTML = `<div class="detail-name">${icon(kind.icon)}<span>${esc(Model.name(node))}</span></div>`
+      + `<div class="detail-path">${pathHtml()}${badges.join('')}</div>`
+      + (params.length > 0 ? section('Parameters', `<pre class="code">${esc(params.join('\n'))}</pre>`) : '')
+      + (docs.length > 0 ? section('Documentation', `<div class="doc comment">${esc(docs.join('\n'))}</div>`) : '')
+      + columnsHtml()
+      + `<div id="panel-lists" class="section"><input type="text" id="panel-filter" class="ctl-input" autocomplete="off" spellcheck="false" placeholder="Filter the lists..." value="${esc(filter)}"><div></div></div>`;
+    renderLists();
+    $('#panel-filter').addEventListener('input', e => {
+      filter = e.target.value;
+      renderLists();
+    });
+  }
+
+  function renderLists() {
+    $('#panel-filter').nextElementSibling.innerHTML = listsHtml(Model.isContainer(node));
+  }
+
+  const section = (title, html, count) => `<div class="section"><div class="section-head"><span>${esc(title)}</span>${count === undefined ? '' : `<span class="count">${num(count)}</span>`}</div>${html}</div>`;
+
+  function pathHtml() {
+    const parts = Model.ancestors(node).map(up => `<span class="link" data-node="${up}">${esc(Model.name(up))}</span>`);
+    if (Model.hasPlace(node) && Model.data.repos.length > 1) parts.unshift(`<span>${esc(Model.data.repos[Model.repoOf(node)].name)}</span>`);
+    return parts.join('<span>›</span>');
+  }
+
+  const fileHtml = place => `<button class="badge is-file" data-place="${place.index}" title="${esc(openTitle(place))}">${esc(place.extension)}${icon('arrow-square-out')}</button>`;
+
+  /** Extra data per node that the graph file may bring along. */
+  function columnsHtml() {
+    return Model.data.columns.filter(column => ![null, undefined, ''].includes(column.values[node]))
+      .map(column => section(column.label, `<div class="doc">${esc(column.values[node])}</div>`)).join('');
+  }
+
+  // ---------------------------------------------------------------- lists
+
+  const matches = i => !filter || filter.toLowerCase().split(/\s+/).every(word => Model.fullName(i).toLowerCase().includes(word));
+
+  function rowHtml({ node: i, calls }, { plain = false, link = '' }) {
+    const row = `<button class="row" data-node="${i}" title="${esc(Model.fullName(i))}">${icon(Model.kindOf(i).icon)}<span class="name">${esc(Model.name(i))}</span><span class="where">${esc(plain ? '' : Model.caption(i))}</span>${calls > 1 && !link ? `<span class="calls" title="${plural(calls, 'call')}">${num(calls)}</span>` : ''}</button>`;
+    if (!link) return row;
+    return `<div class="row-group">${row}<button class="row-calls" data-calls="${link} ${i}" title="${plural(calls, 'call')}. Show the single calls">${num(calls)}${icon('caret-down')}</button></div>`;
+  }
+
+  function rowsHtml(id, items, options = {}) {
+    const shown = full.has(id) || items.length <= LIMIT + 3 ? items : items.slice(0, LIMIT);
+    const more = shown.length < items.length ? `<button class="more" data-full="${esc(id)}">Show all ${num(items.length)}</button>` : '';
+    return `<div class="rows">${shown.map(item => rowHtml(item, options)).join('')}</div>${more}`;
+  }
+
+  function toggleCalls(button) {
+    const group = button.closest('.row-group');
+    const open = group.nextElementSibling;
+    if (open && open.classList.contains('call-list')) { open.remove(); return; }
+    const [direction, other] = button.dataset.calls.split(' ');
+    const [from, to] = direction === 'out' ? [node, Number(other)] : [Number(other), node];
+    const calls = Model.callsBetween(from, to);
+    const link = i => `<span class="link" data-node="${i}">${esc(Model.name(i))}</span>`;
+    const lines = calls.slice(0, 500).map(call => `<div>${link(call.source)} ${icon('arrow-right')} ${link(call.target)}</div>`);
+    if (calls.length > lines.length) lines.push('<div>...</div>');
+    group.insertAdjacentHTML('afterend', `<div class="call-list">${lines.join('')}</div>`);
+  }
+
+  const sorted = items => items.sort((a, b) => b.calls - a.calls || compare(Model.caption(a.node), Model.caption(b.node)) || compare(Model.name(a.node), Model.name(b.node)));
+
+  function listHtml(out, byOwner) {
+    const items = Model.links(node, out, byOwner);
+    const id = out ? 'out' : 'in';
+    const rows = sorted(items.filter(item => matches(item.node)));
+    if (filter && rows.length === 0) return '';
+    return section(sideTitle(out, byOwner), rows.length > 0 ? rowsHtml(id, rows, { link: byOwner ? id : '' }) : '<div class="none">None</div>', items.length);
+  }
+
+  function listsHtml(byOwner) {
+    const html = [listHtml(false, byOwner)];
+    if (Model.hasPlace(node)) html.push(listHtml(true, byOwner));
+    Model.data.relations.forEach((relation, r) => {
+      if (Model.follows(relation)) return;
+      for (const out of [false, true]) {
+        const items = Model.related(node, r, out).filter(item => matches(item.node));
+        if (items.length > 0) html.push(section(out ? relation.out : relation.in, rowsHtml(`${relation.id} ${out}`, sorted(items)), items.length));
+      }
+    });
+    const children = Model.childrenOf(node).filter(matches);
+    if (children.length > 0) {
+      const items = children.map(child => ({ node: child, calls: Model.counts(child, false).in }));
+      html.push(section('Contains', rowsHtml('contains', items, { plain: true }), items.length));
+    }
+    return html.join('');
+  }
+
+  // ---------------------------------------------------------------- opening files
+
+  function placeOf(index) {
+    const { data } = Model;
+    const file = data.places.file[index];
+    return { path: `${data.repos[data.files.repo[file]].root}/${data.files.path[file]}`, line: data.places.line[index] };
+  }
+
+  const opener = () => Model.data.openers.find(entry => entry.id === state.opener) || Model.data.openers[0];
+
+  /**
+   * Hands the file to a program through its link (codetree://, vscode://). The page cannot see whether that worked: if it keeps the focus, the path is copied.
+   * A program that has worked before may only be slow to start and gets more time, but a page must copy within 5 s after a click.
+   */
+  function open(index) {
+    const { path, line } = placeOf(index);
+    const target = opener();
+    if (!target) {
+      copyPath(path);
+      return;
+    }
+    const encoded = encodeURIComponent(path).replace(/%2F/g, '/').replace(/%3A/g, ':');
+    const patience = state.working[target.id] ? 4000 : 1500;
+    let left = false;
+    const leave = () => {
+      left = true;
+      state.working[target.id] = true;
+      Settings.save();
+    };
+    window.addEventListener('blur', leave, { once: true });
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    frame.src = target.url.replace('{path}', encoded).replace('{line}', line);
+    document.body.append(frame);
+    setTimeout(() => {
+      window.removeEventListener('blur', leave);
+      frame.remove();
+      if (!left) copyPath(path, target.setup);
+    }, patience);
+  }
+
+  async function copyPath(path, setup) {
+    const text = nativePath(path);
+    let result = 'its path was copied';
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (err) {
+      result = 'its path could not be copied';
+    }
+    const others = Model.data.openers.length > 1 ? ', or choose another program under "Open files with" in the menu' : '';
+    toast(`The file did not open, ${result}:<br><code>${esc(text)}</code>${setup ? `<br>To open files from this page, run this once${others}:<br><code>${esc(setup)}</code>` : ''}`, 'is-hint');
+  }
+
+  function bind() {
+    $('#close-panel').addEventListener('click', () => App.setPanel(false));
+    document.addEventListener('click', e => {
+      const at = selector => e.target.closest(selector);
+      if (at('[data-calls]')) toggleCalls(at('[data-calls]'));
+      else if (at('#panel [data-place]')) open(Number(at('[data-place]').dataset.place));
+      else if (at('#panel [data-node]')) App.focus(Number(at('[data-node]').dataset.node));
+      else if (at('[data-full]')) {
+        full.add(at('[data-full]').dataset.full);
+        renderLists();
+      }
+    });
+  }
+
+  return { bind, show, toggle, render, open };
+})();
+
+// ================================================================ toolbar and menu
+
+const Toolbar = (() => {
+  const RESULTS = 50;
+  const results = $('#search-results');
+  const input = $('#global-search');
+  let active = 0;
+  let jumpsFilled = false;
+
+  function sync() {
+    $$('.mode-overview-btn').forEach(el => el.classList.toggle('is-active', state.view === 'overview'));
+    $$('.mode-focus-btn').forEach(el => el.classList.toggle('is-active', state.view === 'focus'));
+    $('#back-btn').disabled = !App.canGo(-1);
+    $('#forward-btn').disabled = !App.canGo(1);
+    $$('.ctl-toggle[data-detail]').forEach(el => {
+      el.disabled = !Tree.scene.details.includes(el.dataset.detail);
+      el.title = `${el.getAttribute('aria-label')} on the cards${el.disabled ? ' (none in this view, focus a routine)' : ''}`;
+    });
+  }
+
+  function build() {
+    const { data } = Model;
+    const button = (attribute, id, label, symbol, on) => `<button class="ctl ctl-toggle${on ? ' is-active' : ''}" ${attribute}="${esc(id)}" title="${esc(label)}" aria-label="${esc(label)}" aria-pressed="${on}">${icon(symbol)}<span class="toggle-label">${esc(label)}</span></button>`;
+    $$('.detail-toggles').forEach(el => { el.innerHTML = button('data-detail', 'params', 'Parameters', 'brackets-round', state.details.params) + button('data-detail', 'doc', 'Docs', 'text-align-left', state.details.doc); });
+    $$('.flag-toggles').forEach(el => { el.innerHTML = data.flags.filter(flag => flag.hidden).map(flag => button('data-flag', flag.id, flag.label, flag.icon, Boolean(state.shown[flag.id]))).join(''); });
+
+    $('#relation-section').hidden = data.relations.length < 2;
+    $('#relation-toggles').innerHTML = data.relations.map(relation => `<label class="menu-check"><input type="checkbox" data-relation="${esc(relation.id)}"${Model.follows(relation) ? ' checked' : ''}> ${esc(relation.out)}</label>`).join('');
+    $('#opener-section').hidden = data.openers.length < 2;
+    $('#opener-select').innerHTML = data.openers.map(opener => `<option value="${esc(opener.id)}"${opener.id === state.opener ? ' selected' : ''}>${esc(opener.label)}</option>`).join('');
+    $('#graph-note').innerHTML = data.repos.map(repo => `<b>${esc(repo.name)}</b><br>${num(repo.files)} files, ${num(repo.symbols)} symbols, ${num(repo.edges)} links${repo.indexed ? `<br>indexed ${new Date(repo.indexed).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' })}` : ''}`).join('<br>');
+    jumpsFilled = false;
+    sync();
+  }
+
+  function fillJumps() {
+    if (jumpsFilled) return;
+    jumpsFilled = true;
+    const option = (value, text) => `<option value="${value}">${esc(text)}</option>`;
+    const containers = Array.from(Model.owners).filter(node => Model.hasPlace(node) && Model.visible(node)).sort((a, b) => compare(Model.name(a), Model.name(b)));
+    $('#jump-container').innerHTML = option('', 'Jump to package or class') + containers.map(node => option(node, Model.name(node))).join('');
+    $('#jump-hub').innerHTML = option('', 'Jump to most used') + Model.hubs(100).map(node => option(node, `${Model.fullName(node)} (${num(Model.counts(node, false).in)})`)).join('');
+    $('#jump-repo').hidden = Model.data.repos.length < 2;
+    $('#jump-repo').innerHTML = option('', 'Jump to repository') + Model.data.repos.map((repo, i) => option(i, repo.name)).join('');
+  }
+
+  // ---------------------------------------------------------------- search
+
+  function highlighted(text, word) {
+    const at = text.toLowerCase().indexOf(word);
+    return at < 0 || !word ? esc(text) : `${esc(text.slice(0, at))}<b>${esc(text.slice(at, at + word.length))}</b>${esc(text.slice(at + word.length))}`;
+  }
+
+  function renderSearch() {
+    const query = input.value.trim();
+    results.hidden = !query || !Model.data;
+    if (results.hidden) return;
+    const word = query.toLowerCase().split(/[\s.:/\\]+/).filter(Boolean).pop() || '';
+    active = 0;
+    results.innerHTML = Model.search(query, RESULTS).map(({ node, via, text }, i) => `
+      <button class="search-result${i === 0 ? ' is-active' : ''}" data-node="${node}">
+        <div class="search-kind">${icon(Model.kindOf(node).icon, 'icon')} ${esc(Model.kindOf(node).label)} <span>${esc(Model.caption(node))}</span></div>
+        <div class="search-name">${via ? `${esc(Model.name(node))}, ${via}: ` : ''}${highlighted(via ? text : Model.name(node), via ? query.toLowerCase() : word)}</div>
+      </button>`).join('') || '<div class="search-empty">No results</div>';
+    results.scrollTop = 0;
+  }
+
+  function choose(node) {
+    input.value = '';
+    input.blur();
+    results.hidden = true;
+    App.focus(node);
+  }
+
+  function onSearchKey(e) {
+    const items = [...results.querySelectorAll('.search-result')];
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (items.length === 0) return;
+      items[active]?.classList.remove('is-active');
+      active = (active + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+      items[active].classList.add('is-active');
+      items[active].scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter' && items[active]) {
+      choose(Number(items[active].dataset.node));
+    } else if (e.key === 'Escape') {
+      e.stopPropagation(); // it would close the panel, too
+      input.value = '';
+      results.hidden = true;
+      input.blur();
+    }
+  }
+
+  // ---------------------------------------------------------------- wiring
+
+  function closeMenus() {
+    $('#burger-menu').hidden = true;
+    results.hidden = true;
+  }
+
+  function bind() {
+    $('#burger-btn').addEventListener('click', () => {
+      const menu = $('#burger-menu');
+      if (menu.hidden && Model.data) fillJumps();
+      menu.hidden = !menu.hidden;
+    });
+    document.addEventListener('pointerdown', e => {
+      if (!e.target.closest('#burger-menu, #burger-btn')) $('#burger-menu').hidden = true;
+      if (!e.target.closest('#search-container')) results.hidden = true;
+    }, true);
+
+    input.addEventListener('input', renderSearch);
+    input.addEventListener('focus', renderSearch);
+    input.addEventListener('keydown', onSearchKey);
+    results.addEventListener('click', e => {
+      const item = e.target.closest('.search-result');
+      if (item) choose(Number(item.dataset.node));
+    });
+
+    $('#back-btn').addEventListener('click', () => App.step(-1));
+    $('#forward-btn').addEventListener('click', () => App.step(1));
+    $$('.mode-overview-btn').forEach(el => el.addEventListener('click', App.overview));
+    $$('.mode-focus-btn').forEach(el => el.addEventListener('click', App.refocus));
+
+    document.addEventListener('click', e => {
+      const button = e.target.closest('.ctl-toggle');
+      if (!button) return;
+      const { detail, flag } = button.dataset;
+      if (detail) App.change(() => { state.details[detail] = !state.details[detail]; }, false);
+      else App.change(() => { state.shown[flag] = !state.shown[flag]; }, true);
+    });
+    $('#relation-toggles').addEventListener('change', e => App.change(() => { state.follow[e.target.dataset.relation] = e.target.checked; }, true));
+    $('#opener-select').addEventListener('change', e => {
+      state.opener = e.target.value;
+      Settings.save();
+    });
+    for (const id of ['#jump-container', '#jump-hub']) {
+      $(id).addEventListener('change', e => {
+        const node = e.target.value;
+        e.target.value = '';
+        closeMenus();
+        if (node !== '') App.focus(Number(node));
+      });
+    }
+    $('#jump-repo').addEventListener('change', e => {
+      const repo = e.target.value;
+      e.target.value = '';
+      closeMenus();
+      if (repo !== '') App.showRepo(Number(repo));
+    });
+    $$('.graph-file').forEach(el => el.addEventListener('change', () => {
+      if (el.files[0]) App.openFile(el.files[0]);
+      el.value = '';
+      closeMenus();
+    }));
+  }
+
+  return { bind, build, sync, closeMenus, focusSearch() { input.focus(); input.select(); } };
+})();
+
+// ================================================================ app
+
+const App = (() => {
+  const tooltip = $('#tooltip');
+  const session = String(Date.now()); // tells the history entries of this page load from older ones
+  let entries = []; // { view, node, open, camera }
+  let at = -1;
+  let overviewScene = null;
+  let tooltipTimer = 0;
+
+  // ---------------------------------------------------------------- navigation
+
+  const current = () => entries[at];
+  const canGo = delta => Boolean(entries[at + delta]);
+  const hash = entry => (entry.view === 'focus' ? `#${encodeURIComponent(Model.address(entry.node))}` : location.pathname + location.search);
+
+  function fromHash() {
+    let wanted = '';
+    try { wanted = decodeURIComponent(location.hash.slice(1)); } catch (err) { /* damaged link */ }
+    const node = wanted ? Model.find(wanted) : -1;
+    return node < 0 ? { view: 'overview' } : { view: 'focus', node };
+  }
+
+  function remember() {
+    if (current()) current().camera = { ...Canvas.camera };
+  }
+
+  function go(entry) {
+    remember();
+    entries = [...entries.slice(0, at + 1), entry];
+    at++;
+    history.pushState({ session, at }, '', hash(entry));
+    show(entry);
+  }
+
+  const step = delta => { if (canGo(delta)) history.go(delta); };
+
+  function onPopState(e) {
+    if (!Model.data) return;
+    remember();
+    if (e.state && e.state.session === session && entries[e.state.at]) {
+      at = e.state.at;
+    } else {
+      entries = [fromHash()];
+      at = 0;
+    }
+    show(current());
+  }
+
+  function focus(node) {
+    if (state.view === 'focus' && node === state.focus) setPanel(true);
+    else go({ view: 'focus', node });
+  }
+
+  function overview() { if (state.view !== 'overview') go({ view: 'overview' }); }
+  function refocus() { if (state.view !== 'focus') go({ view: 'focus', node: state.focus >= 0 ? state.focus : Model.hub() }); }
+
+  /** Shows a history entry. The symbol both views have in common stays where it is on the screen, then the camera moves on. */
+  function show(entry) {
+    const shared = entry.view === 'focus' ? entry.node : state.view === 'focus' ? Model.owner(state.focus) : -1;
+    const before = Tree.scene.byNode.get(shared) || (entry.view === 'overview' ? Tree.scene.root : null);
+    const from = before ? Canvas.project(Tree.centre(before)) : null;
+    const z = Canvas.camera.z;
+    state.view = entry.view;
+    if (entry.view === 'focus') {
+      state.focus = entry.node;
+      reveal(entry.node);
+    }
+    hideTooltip();
+    Panel.toggle(state.view === 'focus' && state.panel && (window.innerWidth >= 640 || Boolean(entry.details)));
+    if (state.view === 'focus') Panel.show(state.focus);
+    if (entry.view === 'focus' && !entry.open) entry.open = Family.firstOpen(entry.node, Model.isContainer(entry.node), Math.max(6, Math.floor(Canvas.size.height / (CARD.height + CARD.gap + CARD.familyGap))));
+    state.open = entry.open || [];
+    build();
+    const target = entry.camera || (state.view === 'focus' ? Canvas.framing() : Canvas.fitting(Tree.scene.start));
+    const after = Tree.scene.byNode.get(shared);
+    const inView = from && from.x > 0 && from.y > 0 && from.x < Canvas.size.width && from.y < Canvas.size.height;
+    if (after && inView) {
+      Canvas.move(Canvas.aim(Tree.centre(after), z, from));
+      Canvas.glide(target);
+    } else {
+      Canvas.move(target);
+    }
+  }
+
+  /** A focused symbol that is hidden by default (a test for example) switches its kind on, else its neighbours would be missing. */
+  function reveal(node) {
+    if (Model.visible(node)) return;
+    Model.data.flags.forEach(flag => { if (flag.hidden && Model.flags(node) & flag.bit) state.shown[flag.id] = true; });
+    Settings.save();
+    Model.applyFilters();
+    overviewScene = null;
+    Toolbar.build();
+  }
+
+  function build() {
+    if (state.view === 'overview') {
+      overviewScene = overviewScene || Tree.overviewScene(Canvas.size);
+      Tree.show(overviewScene);
+    } else {
+      Tree.show(Tree.focusScene(state.focus, state.open));
+    }
+    Canvas.buildMinimap();
+    Toolbar.sync();
+  }
+
+  function rebuild(anchor) {
+    const before = anchor && Canvas.project(Tree.centre(anchor));
+    build();
+    const after = anchor && (anchor.key ? Tree.byKey(anchor.key) : null);
+    Canvas.move(after ? Canvas.aim(Tree.centre(after), Canvas.camera.z, before) : { ...Canvas.camera });
+    return after;
+  }
+
+  function toggle(key) {
+    hideTooltip();
+    const card = Tree.byKey(key);
+    const isRoot = card === Tree.scene.root;
+    const side = isRoot ? Number(key) : card.side;
+    const opening = !state.open.includes(key);
+    if (opening) state.open.push(key);
+    else state.open.splice(state.open.indexOf(key), 1);
+    const after = rebuild(isRoot ? { ...card, key } : card);
+    const children = after && (isRoot ? after.sides[side] : after.children);
+    if (!opening || !children || children.length === 0) return;
+    const { camera, size } = Canvas;
+    const edge = (children[0].x + (side > 0 ? CARD.width + 24 : -24) - camera.x) * camera.z;
+    const push = side > 0 ? Math.max(0, edge - size.width) : Math.min(0, edge);
+    if (push !== 0) Canvas.glide({ x: camera.x + push / camera.z, y: camera.y, z: camera.z });
+  }
+
+  // ---------------------------------------------------------------- settings
+
+  function change(update, filters) {
+    update();
+    Settings.save();
+    if (filters) Model.applyFilters();
+    overviewScene = null;
+    Toolbar.build();
+    if (state.view === 'overview') {
+      build();
+      Canvas.move(Canvas.fitting(Tree.scene.start));
+    } else {
+      rebuild(Tree.scene.root);
+      Panel.render();
+    }
+  }
+
+  function setPanel(visible) {
+    if (window.innerWidth >= 640) {
+      state.panel = visible;
+      Settings.save();
+    }
+    const middle = Canvas.size.width / 2;
+    Panel.toggle(visible && state.view === 'focus');
+    if (visible) Panel.show(state.focus);
+    const { camera, size } = Canvas;
+    Canvas.glide({ x: camera.x + (middle - size.width / 2) / camera.z, y: camera.y, z: camera.z });
+  }
+
+  function showRepo(repo) {
+    const cards = () => Tree.scene.cards.filter(card => Model.repoOf(card.node) === repo);
+    overview();
+    const list = cards();
+    if (list.length === 0) return;
+    const bounds = list.reduce((box, card) => ({ x0: Math.min(box.x0, card.x), y0: Math.min(box.y0, card.y), x1: Math.max(box.x1, card.x + CARD.width), y1: Math.max(box.y1, card.y + card.h) }), { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity });
+    Canvas.glide(Canvas.fitting(bounds));
+  }
+
+  // ---------------------------------------------------------------- pointer and keyboard
+
+  function onClick(card, target) {
+    Toolbar.closeMenus();
+    const button = target.closest ? target.closest('[data-toggle], [data-place]') : null;
+    if (button && button.dataset.toggle) toggle(button.dataset.toggle);
+    else if (button) Panel.open(Number(button.dataset.place));
+    else if (card && card.items) toggle(card.key);
+    else if (card) focus(card.node);
+  }
+
+  function hideTooltip() {
+    clearTimeout(tooltipTimer);
+    tooltip.hidden = true;
+  }
+
+  function onPoint(card, e) {
+    $('#viewport').classList.toggle('is-over-card', Boolean(card));
+    if (!Tree.point(card)) return;
+    hideTooltip();
+    Canvas.repaint();
+    if (!card) return;
+    const box = $('#stage').getBoundingClientRect();
+    const x = e.clientX - box.left;
+    const y = e.clientY - box.top;
+    tooltipTimer = setTimeout(() => {
+      tooltip.innerHTML = tooltipHtml(card);
+      tooltip.hidden = false;
+      tooltip.style.left = `${clamp(x + 14, 4, Math.max(4, box.width - tooltip.offsetWidth - 4))}px`;
+      tooltip.style.top = `${y + 18 + tooltip.offsetHeight > box.height ? y - tooltip.offsetHeight - 10 : y + 18}px`;
+    }, 350);
+  }
+
+  function tooltipHtml(card) {
+    if (card.items) return `<b>${esc(card.label)}</b>${esc(card.caption)}`;
+    const places = Model.places(card.node).slice(0, 4).map(place => `${esc(place.path)}:${place.line}`);
+    const doc = Model.text(card.node, 'doc');
+    const byOwner = Tree.scene.byOwner;
+    const counts = Model.counts(card.node, byOwner);
+    return `<b>${esc(Model.name(card.node))}</b>${esc(Model.kindOf(card.node).label)}, ${esc(Model.caption(card.node))}${doc ? `<br><i class="comment">${esc(doc)}</i>` : ''}`
+      + `<br>${sideTitle(false, byOwner)}: ${num(counts.in)}<br>${sideTitle(true, byOwner)}: ${num(counts.out)}<br>${places.join('<br>')}`;
+  }
+
+  function onKey(e) {
+    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+    const command = e.ctrlKey || e.metaKey;
+    if ((e.key === '/' && !typing) || (command && ['f', 'k'].includes(e.key.toLowerCase()))) {
+      e.preventDefault();
+      Toolbar.focusSearch();
+      return;
+    }
+    if (typing || !Model.data) return;
+    const pan = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (command && e.key.toLowerCase() === 'z') step(e.shiftKey ? 1 : -1);
+    else if (command && e.key.toLowerCase() === 'y') step(1);
+    else if (command || e.altKey) return;
+    else if (e.key === 'Escape') { if ($('#burger-menu').hidden) setPanel(false); else Toolbar.closeMenus(); }
+    else if (e.key === '+') Canvas.zoomStep(1);
+    else if (e.key === '-') Canvas.zoomStep(-1);
+    else if (e.key === '0') Canvas.glide(Canvas.fitting());
+    else if (e.key === 'Home') overview();
+    else if (pan) Canvas.move({ x: Canvas.camera.x + pan[0] * 120 / Canvas.camera.z, y: Canvas.camera.y + pan[1] * 120 / Canvas.camera.z, z: Canvas.camera.z });
+    else return;
+    e.preventDefault();
+  }
+
+  // ---------------------------------------------------------------- loading
+
+  function fail(error) {
+    console.error(error);
+    $('#app-loading').classList.add('is-done');
+    if (Model.data && $('#empty-state').hidden) {
+      toast(esc(`The graph could not be read: ${error.message}`));
+      return;
+    }
+    $('#action-bar').hidden = true;
+    $('#empty-state').hidden = false;
+    $('#empty-message').innerHTML = error.message === 'missing'
+      ? `No graph found next to this page.\nCreate one with\n<code>python scripts/build_graph_html.py C:/git/my-repo -o ${esc(Io.dataName())}.html</code>\nor drop a graph file here.`
+      : esc(`The graph could not be read: ${error.message}`);
+  }
+
+  async function open(read) {
+    $('#app-loading').classList.remove('is-done');
+    $('#app-loading-step').textContent = 'Reading the graph...';
+    try {
+      const data = await read();
+      $('#app-loading-step').textContent = 'Arranging the packages...';
+      await nextPaint();
+      Model.load(data);
+      document.title = `${data.title} | Code graph`;
+      $('#empty-state').hidden = true;
+      $('#action-bar').hidden = false;
+      overviewScene = null;
+      state.focus = -1;
+      Tree.show(Tree.focusScene(0, []));
+      Toolbar.build();
+      entries = [fromHash()];
+      at = 0;
+      history.replaceState({ session, at }, '');
+      Canvas.measure();
+      show(current());
+      $('#app-loading').classList.add('is-done');
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  const openFile = file => open(async () => {
+    const data = await Io.fromFile(file);
+    if (data && data.format === 'codetree-graph') history.replaceState(null, '', location.pathname + location.search); // the symbol in the address belongs to the old graph
+    return data;
+  });
+
+  function boot() {
+    Settings.load();
+    $$('[data-icon]').forEach(el => { el.textContent = glyphs.get(el.dataset.icon); });
+    Toolbar.bind();
+    Panel.bind();
+    Canvas.bind({ onClick, onPoint });
+    window.addEventListener('popstate', onPopState);
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('is-dropping'); });
+    document.addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('is-dropping'); });
+    document.addEventListener('drop', e => {
+      e.preventDefault();
+      document.body.classList.remove('is-dropping');
+      if (e.dataTransfer.files[0]) openFile(e.dataTransfer.files[0]);
+    });
+    open(Io.beside);
+  }
+
+  return { boot, focus, overview, refocus, step, canGo, change, setPanel, showRepo, openFile };
+})();
+
+App.boot();
+</script>
+</body>
+</html>

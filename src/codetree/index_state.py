@@ -12,6 +12,7 @@ Every event is set even when a phase fails, so waiters never hang; they check
 ``indexer`` / ``error`` afterwards.
 """
 
+import json
 import os
 import threading
 import time
@@ -34,6 +35,9 @@ def _wait_timeout_from_env(default: float = 20.0) -> float:
 # How long a tool call waits for indexing before answering "still building".
 # Override with CODETREE_WAIT_TIMEOUT (seconds) for clients with short tool timeouts.
 WAIT_TIMEOUT = _wait_timeout_from_env()
+
+# How often the log says how far a step is, in seconds.
+REPORT_INTERVAL = 2.0
 
 
 class IndexState:
@@ -64,11 +68,50 @@ class IndexState:
         self._discovered: set[str] = set()
         self._parsed = 0
         self._from_cache = 0
+        self._client: str | None = None
+        self._status: dict = {}
+        self._next_report = 0.0
+        self._status_lock = threading.Lock()
 
         self.files_ready = threading.Event()
         self.index_ready = threading.Event()
         self.graph_ready = threading.Event()
         self._thread: threading.Thread | None = None
+
+    # ── Status lines in the log ──────────────────────────────────────────
+
+    def _report(self, state: str, text: str, **progress) -> None:
+        """Log how this server is doing as `status {...}`, for tools that follow the log.
+
+        Claude Desktop runs two copies of a server that write to the same log, so the line names the process and, once known, the client.
+        """
+        with self._status_lock:
+            self._status = {"state": state, "text": text, **progress}
+            self._write_status()
+
+    def _write_status(self) -> None:
+        line = {**self._status, "copy": os.getpid()}
+        if self._client:
+            line["client"] = self._client
+        self._log(f"status {json.dumps(line)}")
+
+    def _busy(self, step: str, done: int = 0, total: int = 0) -> None:
+        """Report a new step at once, and how far it is every REPORT_INTERVAL."""
+        now = time.monotonic()
+        if step == self._status.get("text") and now < self._next_report:
+            return
+        self._next_report = now + REPORT_INTERVAL
+        progress = {"done": done, "total": total} if total else {}
+        self._report("busy", step, **progress, since=int(self.started_at))
+
+    def set_client(self, name: str) -> None:
+        """Remember who this server works for and say it in the log."""
+        with self._status_lock:
+            if name == self._client:
+                return
+            self._client = name
+            if self._status:
+                self._write_status()
 
     # ── Building ─────────────────────────────────────────────────────────
 
@@ -89,6 +132,7 @@ class IndexState:
         except Exception as exc:
             self._fail(f"indexing failed: {exc!r}")
             self._log(f"startup FAILED: {self.error}")
+            self._report("error", f"Indexing failed: {exc}")
             self.graph_ready.set()  # no graph without an index — release waiters
             if raise_errors:
                 raise
@@ -102,10 +146,11 @@ class IndexState:
             self._log(f"indexed {self._parsed} changed files "
                       f"({self._from_cache} from cache) in "
                       f"{time.time() - self.started_at:.1f}s, building graph...")
-            graph_stats = GraphBuilder(str(self.root), self.graph_store).build(indexer=self.indexer)
+            graph_stats = GraphBuilder(str(self.root), self.graph_store, self._busy).build(indexer=self.indexer)
         except Exception as exc:
             self._fail(f"graph build failed: {exc!r}")
             self._log(f"startup FAILED: {self.error}")
+            self._report("warning", f"Graph build failed: {exc}")
             try:
                 self.graph_store.rollback()  # keep the last committed graph intact
             except Exception:
@@ -123,6 +168,7 @@ class IndexState:
 
         self.phase = "ready"
         self.ready_at = time.time()
+        self._report("ok", "{files:,} files, {symbols:,} symbols, {edges:,} edges".format(**self._graph_snapshot))
         self._log(f"ready in {self.ready_at - self.started_at:.1f}s: "
                   f"{len(self.indexer._index)} files, "
                   f"{graph_stats.get('files_indexed', 0)} reindexed / "
@@ -132,6 +178,7 @@ class IndexState:
 
     def _build_index(self) -> None:
         self.phase = "discovering"
+        self._busy("Finding files")
         cache = Cache(self.root)
         cache.load()
 
@@ -148,14 +195,21 @@ class IndexState:
         cached_mtimes = {
             k: v["mtime"] for k, v in (cache._data or {}).items() if "has_errors" in v
         }
-        indexer.build(cached_mtimes=cached_mtimes, files=files, progress=self._on_progress)
+
+        def progress(done: int, total: int) -> None:
+            self._on_progress(done, total)
+            # Cached files are only skipped here, they are read below.
+            self._busy("Indexing files", done - len(indexer.cached_candidates), total)
+
+        indexer.build(cached_mtimes=cached_mtimes, files=files, progress=progress)
         self._parsed = len(indexer._index)
         self._from_cache = len(indexer.cached_candidates)
 
         # Inject cached entries for unchanged files. Only files discovered by this
         # build qualify, so stale cache entries (deleted or now-ignored files,
         # e.g. old worktrees) are never resurrected.
-        for rel_path in indexer.cached_candidates:
+        for number, rel_path in enumerate(indexer.cached_candidates, start=1):
+            self._busy("Indexing files", self._parsed + number, self.files_total)
             path = self.root / rel_path
             try:
                 mtime = path.stat().st_mtime

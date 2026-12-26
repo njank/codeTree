@@ -91,7 +91,8 @@ def _log(msg: str) -> None:
     """Startup progress to stderr. NEVER stdout: that carries the MCP
     protocol. Claude Desktop pipes stderr to logs/mcp-server-<name>.log,
     so this is how users can watch indexing progress."""
-    print(f"[codetree] {msg}", file=sys.stderr, flush=True)
+    # print() writes its `end` separately, so the lines of two threads could run into each other.
+    print(f"[codetree] {msg}\n", end="", file=sys.stderr, flush=True)
 
 
 def _first_attr(obj, *names, default=None):
@@ -213,6 +214,7 @@ class _ProtocolProbe(Middleware):
     def __init__(self, sink=None):
         self._sink = sink if sink is not None else _log
         self._seen: set = set()
+        self.on_client = lambda _name: None
 
     def _write(self, message: str) -> None:
         """Send one line to the sink, swallowing sink failures.
@@ -257,6 +259,7 @@ class _ProtocolProbe(Middleware):
                 if info is not None:
                     name = getattr(info, "name", "?")
                     info_version = getattr(info, "version", "?")
+                    self.on_client(name)
                     self._emit_once(
                         ("era", version, name, info_version),
                         f"serving protocolVersion={version} ({era} era) "
@@ -316,8 +319,9 @@ def create_server(root: str, include: list[str] | None = None,
     """
     mcp = FastMCP("codetree", version=__version__, instructions=INSTRUCTIONS,
                   cache_ttl=CATALOG_CACHE_TTL_S, cache_scope="public")
+    probe = _ProtocolProbe()
     try:
-        mcp.add_middleware(_ProtocolProbe())
+        mcp.add_middleware(probe)
         mcp.add_middleware(_CancelWatch())
     except Exception as exc:  # observational only - never block startup
         _log(f"protocol probe not installed: {exc}")
@@ -364,6 +368,7 @@ def create_server(root: str, include: list[str] | None = None,
     # Windows needs before it can delete a temp repo, and a single atexit hook
     # covers every server instead of leaking one callback per create_server().
     state = IndexState(root, include=include, exclude=exclude, log=_log)
+    probe.on_client = state.set_client
     _register_store(root, state.graph_store)
     if background:
         state.start_background()

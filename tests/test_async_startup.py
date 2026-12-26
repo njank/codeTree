@@ -315,6 +315,38 @@ def test_index_status_reports_committed_graph_during_rebuild(repo, monkeypatch):
     assert after["last_indexed_at"] != committed["last_indexed_at"]
 
 
+def test_second_server_waits_for_the_first_and_uses_its_graph(repo, monkeypatch):
+    from codetree.graph.store import GraphStore
+
+    # Hold the first build in the middle of its transaction.
+    writing, release = threading.Event(), threading.Event()
+    original = GraphStore.symbols_by_name_map
+
+    def held(self):
+        if not writing.is_set():
+            writing.set()
+            release.wait(10)
+        return original(self)
+
+    monkeypatch.setattr(GraphStore, "symbols_by_name_map", held)
+    first = index_state.IndexState(repo)
+    first.start_background()
+    assert writing.wait(10)
+    log = []
+    second = index_state.IndexState(repo, log=log.append)
+    second.graph_store._conn.execute("PRAGMA busy_timeout=0")
+    second.start_background()
+    try:
+        _wait(second.index_ready)
+        assert not second.graph_ready.wait(0.3)
+    finally:
+        release.set()
+    _wait(first.graph_ready)
+    _wait(second.graph_ready)
+    assert (first.phase, second.phase) == ("ready", "ready")
+    assert "0 reindexed / 2 unchanged" in log[-1]
+
+
 def test_syntax_error_flag_survives_warm_start(repo):
     (repo / "broken.py").write_text("def broken(:\n    pass\n")
     cold = _tool(create_server(str(repo)), "get_file_skeleton")(file_path="broken.py")

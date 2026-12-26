@@ -1,7 +1,8 @@
 from pathlib import Path
 from .store import GraphStore
-from .models import SymbolNode
+from .models import SymbolNode, item_qualified_name
 from ..cancellation import CancelledWork
+from ..registry import is_same_name
 
 
 class GraphQueries:
@@ -93,7 +94,7 @@ class GraphQueries:
         cur = conn.execute(
             "SELECT qualified_name, name, kind, parent_qn, file_path, start_line, end_line, "
             "doc, params, is_test, is_entry_point FROM symbols WHERE name = ? COLLATE NOCASE",
-            (query,),
+            (query.strip('"'),),
         )
         candidates = [
             SymbolNode(
@@ -135,7 +136,7 @@ class GraphQueries:
 
         if query:
             conditions.append("s.name LIKE ?")
-            params.append(f"%{query}%")
+            params.append("%" + query.strip('"') + "%")
         if kind:
             conditions.append("s.kind = ?")
             params.append(kind)
@@ -233,8 +234,10 @@ class GraphQueries:
             # Also check unresolved form: callers may point to ?::name
             parts = current_qn.rsplit("::", 1)
             if len(parts) == 2 and not parts[0].startswith("?"):
-                unresolved_qn = f"?::{parts[1]}"
-                callers = callers + self._store.edges_to(unresolved_qn, edge_type="CALLS")
+                callers = callers + [
+                    edge for edge in self._store.unresolved_edges_to(parts[1])
+                    if is_same_name(parts[0], parts[1], edge.target_qn[3:])
+                ]
             for edge in callers:
                 caller_qn = edge.source_qn
                 if caller_qn in visited or caller_qn.startswith("?::"):
@@ -298,7 +301,7 @@ class GraphQueries:
             cmd = ["git", "diff", diff_scope, "--name-only"]
 
         try:
-            result = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(cmd, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
             changed_files = [f.strip() for f in result.stdout.strip().split("\n") if f.strip()]
         except Exception:
             return []
@@ -385,7 +388,7 @@ class GraphQueries:
             for item in entry.skeleton:
                 if item["type"] not in ("function", "method"):
                     continue
-                if symbol_name and item["name"] != symbol_name:
+                if symbol_name and entry.spelling(item["name"]) != entry.spelling(symbol_name):
                     continue
                 # Skip already-documented symbols
                 if item.get("doc", "").strip():
@@ -402,9 +405,7 @@ class GraphQueries:
                 variables = entry.plugin.extract_variables(entry.source, name)
 
                 # Get callers from graph
-                qn = f"{fp}::{name}"
-                if item.get("parent"):
-                    qn = f"{fp}::{item['parent']}.{name}"
+                qn = item_qualified_name(fp, entry, item)
                 callers = []
                 edges = self._store.edges_to(qn, edge_type="CALLS")
                 for e in edges:

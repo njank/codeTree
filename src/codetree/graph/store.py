@@ -3,8 +3,10 @@ import threading
 import time
 from pathlib import Path
 from .models import SymbolNode, Edge
+from ..registry import is_same_name
 
-SCHEMA_VERSION = "1"
+# Raise it when the tables change.
+SCHEMA_VERSION = "6"
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -42,16 +44,51 @@ CREATE TABLE IF NOT EXISTS edges (
     PRIMARY KEY (source_qn, target_qn, type)
 );
 
+-- Calls and imports before they are resolved. Links into a file stay valid as long as its interface does.
+CREATE TABLE IF NOT EXISTS raw_links (
+    file_path TEXT PRIMARY KEY,
+    interface TEXT NOT NULL,
+    links TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path);
 CREATE INDEX IF NOT EXISTS idx_symbols_kind ON symbols(kind);
-CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_qn);
-CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_qn);
+DROP INDEX IF EXISTS idx_edges_source;
+DROP INDEX IF EXISTS idx_edges_target;
+-- Without the type SQLite prefers idx_edges_type and reads every call for each lookup.
+CREATE INDEX IF NOT EXISTS idx_edges_source_type ON edges(source_qn, type);
+CREATE INDEX IF NOT EXISTS idx_edges_target_type ON edges(target_qn, type);
 CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(type);
+CREATE INDEX IF NOT EXISTS idx_edges_unresolved ON edges(target_qn COLLATE NOCASE)
+    WHERE target_qn >= '?::' AND target_qn < '?:;';
 """
 
 
+def _range_of(file_path: str) -> tuple[str, str]:
+    """Bounds of the qualified names in a file: every "file::name" sorts in ["file::", "file:;").
+
+    Unlike LIKE, a range scan uses the index and is exact (no case folding, no '_' wildcard).
+    """
+    return file_path + "::", file_path + ":;"
+
+
+def _when_unlocked(action, max_wait: float, on_wait=lambda: None):
+    """Run `action`, again and again while another server locks the graph, with on_wait() in between."""
+    deadline = time.monotonic() + max_wait
+    while True:
+        try:
+            return action()
+        except sqlite3.OperationalError as error:
+            if "locked" not in str(error) or time.monotonic() > deadline:
+                raise
+        on_wait()
+        time.sleep(0.1)
+
+
 class GraphStore:
+    _MAX_WAIT = 3600  # seconds; the first build of a large repo takes minutes
+
     def __init__(self, root: str):
         self._root = Path(root)
         self._db_path = self._root / ".codetree" / "graph.db"
@@ -62,8 +99,10 @@ class GraphStore:
     def open(self):
         with self._lock:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            # Another server may be creating the indexes of a large graph right now.
+            self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False, timeout=60)
+            # Fails at once, whatever the timeout, if another server creates the file at the same time.
+            _when_unlocked(lambda: self._conn.execute("PRAGMA journal_mode=WAL"), 60)
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(_SCHEMA_SQL)
             # Enforce schema version: on mismatch, drop all data so the
@@ -73,7 +112,7 @@ class GraphStore:
             if row is not None and row[0] != SCHEMA_VERSION:
                 self._conn.executescript(
                     "DELETE FROM edges; DELETE FROM symbols; "
-                    "DELETE FROM files; DELETE FROM meta;"
+                    "DELETE FROM files; DELETE FROM raw_links; DELETE FROM meta;"
                 )
                 row = None
             if row is None:
@@ -82,6 +121,7 @@ class GraphStore:
                     (SCHEMA_VERSION,),
                 )
                 self._conn.commit()
+            self._conn.execute("PRAGMA busy_timeout=5000")
 
     def close(self):
         with self._lock:
@@ -89,10 +129,18 @@ class GraphStore:
                 self._conn.close()
                 self._conn = None
 
-    def begin(self):
-        """Begin a transaction. Commits are deferred until commit() is called."""
-        with self._lock:
-            self._in_transaction = True
+    def begin(self, on_wait=lambda: None):
+        """Begin a transaction. Commits are deferred until commit() is called.
+
+        Waits while another server builds the same graph, to go on from what it has committed, and calls on_wait() meanwhile.
+        """
+        def begin():
+            with self._lock:  # not while waiting: close() needs it too
+                if not self._conn.in_transaction:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                self._in_transaction = True
+
+        _when_unlocked(begin, self._MAX_WAIT, on_wait)
 
     def commit(self):
         """Commit the current transaction."""
@@ -212,8 +260,21 @@ class GraphStore:
     def delete_file(self, file_path: str):
         with self._lock:
             self._conn.execute("DELETE FROM files WHERE file_path=?", (file_path,))
+            self._conn.execute("DELETE FROM raw_links WHERE file_path=?", (file_path,))
             if not self._in_transaction:
                 self._conn.commit()
+
+    def upsert_raw_links(self, rows: list[tuple[str, str, str]]):
+        """Rows of (file_path, interface, links)."""
+        self._insert_many("INSERT OR REPLACE INTO raw_links (file_path, interface, links) VALUES ", rows)
+
+    def interfaces(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._conn.execute("SELECT file_path, interface FROM raw_links").fetchall())
+
+    def raw_links(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._conn.execute("SELECT file_path, links FROM raw_links").fetchall())
 
     def all_files(self) -> list[dict]:
         with self._lock:
@@ -294,10 +355,12 @@ class GraphStore:
             )
 
     def symbols_by_name(self, name: str) -> list[SymbolNode]:
+        """Symbols that `name` can mean, in any case where their language ignores it."""
+        name = name.strip('"')
         with self._lock:
             cur = self._conn.execute(
                 "SELECT qualified_name, name, kind, parent_qn, file_path, start_line, end_line, "
-                "doc, params, is_test, is_entry_point FROM symbols WHERE name=?",
+                "doc, params, is_test, is_entry_point FROM symbols WHERE name=? COLLATE NOCASE",
                 (name,),
             )
             return [
@@ -308,6 +371,7 @@ class GraphStore:
                     is_test=bool(r[9]), is_entry_point=bool(r[10]),
                 )
                 for r in cur.fetchall()
+                if is_same_name(r[4], r[1], name)
             ]
 
     def symbols_by_file(self, file_path: str) -> list[SymbolNode]:
@@ -352,6 +416,37 @@ class GraphStore:
             [(e.source_qn, e.target_qn, e.type, e.weight) for e in edges],
         )
 
+    def replace_edges(self, edges: list[Edge], files: list[str] | None = None) -> int:
+        """Make `edges` all edges that start in `files`, or in the repo, and write only what differs. Returns the number of new and changed ones."""
+        with self._lock:
+            self._conn.execute(
+                "CREATE TEMP TABLE wanted_edges (source_qn TEXT, target_qn TEXT, type TEXT, weight REAL, "
+                "PRIMARY KEY (source_qn, target_qn, type)) WITHOUT ROWID"
+            )
+        self._insert_many(
+            "INSERT OR REPLACE INTO wanted_edges (source_qn, target_qn, type, weight) VALUES ",
+            [(e.source_qn, e.target_qn, e.type, e.weight) for e in edges],
+        )
+        obsolete = (
+            "DELETE FROM edges WHERE NOT EXISTS (SELECT 1 FROM wanted_edges w WHERE w.source_qn = edges.source_qn "
+            "AND w.target_qn = edges.target_qn AND w.type = edges.type AND w.weight = edges.weight)"
+        )
+        with self._lock:
+            if files is None:
+                self._conn.execute(obsolete)
+            else:
+                for file_path in files:
+                    self._conn.execute(f"{obsolete} AND source_qn >= ? AND source_qn < ?", _range_of(file_path))
+            written = self._conn.execute(
+                "INSERT INTO edges (source_qn, target_qn, type, weight) "
+                "SELECT source_qn, target_qn, type, weight FROM wanted_edges w WHERE NOT EXISTS (SELECT 1 FROM edges e "
+                "WHERE e.source_qn = w.source_qn AND e.target_qn = w.target_qn AND e.type = w.type)"
+            ).rowcount
+            self._conn.execute("DROP TABLE wanted_edges")
+            if not self._in_transaction:
+                self._conn.commit()
+            return written
+
     def edges_from(self, source_qn: str, edge_type: str | None = None) -> list[Edge]:
         with self._lock:
             if edge_type:
@@ -382,20 +477,16 @@ class GraphStore:
                 )
             return [Edge(r[0], r[1], r[2], r[3]) for r in cur.fetchall()]
 
-    def delete_edges_for_file(self, file_path: str):
+    def unresolved_edges_to(self, name: str) -> list[Edge]:
+        """Calls of `name`, in any case, whose target was not in the repo when the caller was indexed."""
         with self._lock:
-            # Range scans on the indexed columns: every qualified name starting
-            # with "file::" sorts in ["file::", "file:;"). Unlike LIKE, this uses
-            # idx_edges_source/target and is exact (no case folding, no '_' wildcard).
-            low, high = file_path + "::", file_path + ":;"
-            self._conn.execute(
-                "DELETE FROM edges WHERE source_qn >= ? AND source_qn < ?", (low, high)
+            cur = self._conn.execute(
+                "SELECT source_qn, target_qn, type, weight FROM edges "
+                "WHERE target_qn >= '?::' AND target_qn < '?:;' "
+                "AND target_qn=? COLLATE NOCASE AND type='CALLS'",
+                (f"?::{name}",),
             )
-            self._conn.execute(
-                "DELETE FROM edges WHERE target_qn >= ? AND target_qn < ?", (low, high)
-            )
-            if not self._in_transaction:
-                self._conn.commit()
+            return [Edge(r[0], r[1], r[2], r[3]) for r in cur.fetchall()]
 
     # -- Stats -------------------------------------------------------------
 

@@ -93,9 +93,9 @@ MCP tool call → server.py → indexer.py → FileEntry.plugin → tree-sitter 
 | File | Responsibility |
 |---|---|
 | `server.py` | FastMCP 3.1.0 server — defines all 23 tools; each tool asks `IndexState` for the data it needs (single-file → on-demand parse, repo-wide → full index, graph → SQLite graph). Language-unaware. |
-| `index_state.py` | `IndexState` — owns the index lifecycle: discovery → indexing (skeleton cache) → graph build, in a background thread when run as `codetree` (`create_server(root, background=True)`), synchronously by default (tests). Exposes `files_ready`/`index_ready`/`graph_ready` events, bounded waits (`WAIT_TIMEOUT`, env `CODETREE_WAIT_TIMEOUT`), progress and errors for `index_status`. Exposed to tests as `mcp._codetree_state`. |
+| `index_state.py` | `IndexState` — owns the index lifecycle: discovery → indexing (skeleton cache) → graph build, in a background thread when run as `codetree` (`create_server(root, background=True)`), synchronously by default (tests). Exposes `files_ready`/`index_ready`/`graph_ready` events, bounded waits (`WAIT_TIMEOUT`, env `CODETREE_WAIT_TIMEOUT`), progress and errors for `index_status` and as `status {...}` lines in the log. Exposed to tests as `mcp._codetree_state`. |
 | `indexer.py` | Discovers files, stores a `FileEntry` per file (with its plugin + `has_errors` flag), routes all queries through the stored plugin. Builds a definition index and lazy call graph for dead code, blast radius, and clone detection. Discovers files with `git ls-files` (tracked files always; untracked non-ignored files minus `SKIP_DIRS`; nested worktrees/repos/submodules excluded), falling back to an `os.walk` that prunes `SKIP_DIRS` (`.venv`, `node_modules`, `__pycache__`, `.git`, etc.) and nested worktrees. |
-| `cache.py` | `.codetree/index.json` — stores pre-computed skeletons with mtime-based invalidation. Language-unaware. |
+| `cache.py` | `.codetree/index.json` — stores pre-computed skeletons with mtime-based invalidation. Language-unaware: after a change to a language plugin, delete `.codetree` in every indexed repo. |
 | `registry.py` | Maps file extensions → plugin instances. The **only** place languages are registered. |
 
 ### Graph layer (`src/codetree/graph/`)
@@ -103,8 +103,8 @@ MCP tool call → server.py → indexer.py → FileEntry.plugin → tree-sitter 
 | File | Responsibility |
 |---|---|
 | `models.py` | `SymbolNode`, `Edge` dataclasses, `make_qualified_name()` |
-| `store.py` | SQLite persistence (`.codetree/graph.db`) — symbols, edges, files tables with WAL mode |
-| `builder.py` | Incremental graph builder — sha256 change detection, import-aware call resolution with edge weights |
+| `store.py` | SQLite persistence (`.codetree/graph.db`) — symbols, edges, files, raw links tables with WAL mode |
+| `builder.py` | Incremental graph builder — sha256 change detection, import-aware call resolution with edge weights. An update gives the same graph as a build from scratch: when a file is added, removed or has another interface (its skeleton without lines, params and docs), the links of all files are computed again from the stored raw links (calls and imports before they are resolved), without parsing unchanged files. |
 | `queries.py` | Repository map, symbol resolution, graph search, change impact, hot paths, dependency graph, doc suggestions |
 | `dataflow.py` | Intra- and cross-function dataflow tracing and taint path analysis |
 | `git_analysis.py` | Git blame, churn, change coupling analysis |
@@ -125,10 +125,12 @@ MCP tool call → server.py → indexer.py → FileEntry.plugin → tree-sitter 
 | `ruby.py` | RubyPlugin |
 | `kotlin.py` | KotlinPlugin |
 | `plsql.py` | PlsqlPlugin (optional; requires the tree-sitter-plsql Python package) |
+| `plsql_calls.py` | Finds the routine a PL/SQL call means: package prefix, scope, inheritance and declared types, followed through list elements, attributes, record fields, return values and cursor columns |
+| `plsql_docs.py` | Finds the sentence in a PL/SQL comment that says what a symbol is for; copyright lines, names, titles, parameters and change history are no doc |
 | `_template.py` | Boilerplate for adding new languages |
 
 Each plugin implements:
-1. **`extract_skeleton(source: bytes) -> list[dict]`** — top-level classes/functions/methods with `{type, name, line, parent, params, doc}`
+1. **`extract_skeleton(source: bytes) -> list[dict]`** — top-level classes/functions/methods with `{type, name, line, parent, params, doc}`; PL/SQL adds `value_type`, what a name stands for (`Type` in `plsql_calls.py`), and `supertype`
 2. **`extract_symbol_source(source: bytes, name: str) -> tuple[str, int] | None`** — full source text + start line
 3. **`extract_calls_in_function(source: bytes, fn_name: str) -> list[str]`** — sorted callee names
 4. **`extract_symbol_usages(source: bytes, name: str) -> list[dict]`** — all occurrences with `{line, col}`
@@ -138,6 +140,9 @@ Each plugin implements:
 8. **`normalize_source_for_clones(source: bytes) -> str`** — AST-normalized source for clone detection (non-abstract, default in base; requires `_get_parser()`)
 9. **`get_ast_sexp(source: bytes, symbol_name?, max_depth?) -> str | None`** — S-expression AST output (non-abstract, default in base; requires `_get_parser()`)
 10. **`extract_variables(source: bytes, fn_name: str) -> list[dict]`** — local variables with `{name, line, type, kind}` (non-abstract, default `[]`)
+11. **`name_key(name: str) -> str`** — form in which names are compared; override it for languages that ignore case (non-abstract, default: the name itself)
+12. **`raw_calls(source: bytes, item: dict) -> list`** — calls of a function or method before they are resolved, stored as JSON (non-abstract, default: `extract_calls_in_function()`)
+13. **`call_resolver(files: dict)`** — finds the callees for `raw_calls()` where the source says which routine is meant (non-abstract, default None: calls are matched by name)
 
 ### Test structure (`tests/`)
 
@@ -148,6 +153,7 @@ Each plugin implements:
 | `test_file_discovery.py` | git-based discovery (.gitignore, nested worktrees/repos, submodules), walk fallback, stale cache entries |
 | `test_parse_cache.py` | Memoized query compilation and per-thread parse-tree cache |
 | `test_async_startup.py` | Background indexing: non-blocking startup, on-demand single-file tools, "still building" messages, failure handling |
+| `test_status_lines.py` | Status lines in the log, git without the stdin of the server |
 | `test_cache.py` | Cache load/save/invalidation |
 | `tests/languages/test_<lang>.py` | Per-language core tests |
 | `tests/languages/test_<lang>_comprehensive.py` | Exhaustive code pattern coverage per language |
@@ -168,6 +174,7 @@ Each plugin implements:
 | `test_variables.py` | Variable extraction per-language + MCP tool |
 | `test_graph_store.py` | SQLite graph store CRUD operations |
 | `test_graph_builder.py` | Incremental graph builder, sha256 change detection |
+| `test_graph_update.py` | After any edit the updated graph equals one that is built from scratch |
 | `test_graph_queries.py` | Repository map, symbol resolution, graph search |
 | `test_onboarding_tools.py` | `index_status`, `get_repository_map`, `resolve_symbol`, `search_graph` MCP tools |
 | `test_change_impact.py` | Change impact analysis — symbol-based, git-diff-based, transitive |

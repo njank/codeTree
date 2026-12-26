@@ -179,6 +179,13 @@ class LanguagePlugin(ABC):
           - text: str (raw import statement text, stripped of trailing newline)
         """
 
+    def name_key(self, name: str) -> str:
+        """Return the form in which names are compared: two names with the same key are one symbol.
+
+        Override it for languages that ignore case, and give them a call_resolver(): without one, calls are matched as they are written.
+        """
+        return name
+
     def extract_variables(self, source: bytes, fn_name: str) -> list[dict]:
         """Return local variables declared inside a function.
 
@@ -191,6 +198,20 @@ class LanguagePlugin(ABC):
         Default returns empty list. Override per language.
         """
         return []
+
+    def raw_calls(self, source: bytes, item: dict) -> list:
+        """Return the calls of a function or method (an item of the skeleton) as its file states them.
+
+        They are stored as JSON and resolved again whenever another file changes. The default is the list of names; plugins with a call_resolver() return what its resolve() needs.
+        """
+        return self.extract_calls_in_function(source, item["name"])
+
+    def call_resolver(self, files: dict):
+        """Return an object that finds the callees of a routine, or None to match calls by name.
+
+        For languages whose source says which routine a call means. `files` maps the paths of all indexed files of this plugin to their FileEntry. The object needs a method resolve(path, raw_calls) returning (path, parent, name, weight) per callee, with path "?" outside the repo and a weight below 1.0 where only the name matches. It must not depend on more than the paths and skeletons of the files, without lines, params and docs: if those stay the same, the links of unchanged files are kept.
+        """
+        return None
 
     def compute_complexity(self, source: bytes, fn_name: str) -> dict | None:
         """Return cyclomatic complexity breakdown for a function.
@@ -320,7 +341,7 @@ class LanguagePlugin(ABC):
                 elif node.type in number_types:
                     parts.append("_NUM_")
                 else:
-                    parts.append(node.text.decode("utf-8", errors="replace"))
+                    parts.append(self.name_key(node.text.decode("utf-8", errors="replace")))
             else:
                 for child in node.children:
                     walk(child)

@@ -9,7 +9,7 @@ def _run_git(cmd: list[str], cwd: str, timeout: int = 15) -> str | None:
     """Run a git command safely, returning stdout or None on error."""
     try:
         result = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+            cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
         )
         if result.returncode != 0:
             return None

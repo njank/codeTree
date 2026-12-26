@@ -1,7 +1,10 @@
 import pytest
+import sqlite3
 import tempfile
+import threading
+import time
 from pathlib import Path
-from codetree.graph.store import GraphStore, SCHEMA_VERSION
+from codetree.graph.store import GraphStore, SCHEMA_VERSION, _when_unlocked
 from codetree.graph.models import SymbolNode, Edge
 
 
@@ -110,29 +113,67 @@ class TestEdgeCRUD:
         assert len(store.edges_from("a.py::foo", edge_type="CALLS")) == 1
         assert len(store.edges_from("a.py::foo")) == 2
 
-    def test_delete_edges_for_file(self, store):
-        store.upsert_edge(Edge("a.py::foo", "b.py::bar", "CALLS"))
-        store.upsert_edge(Edge("c.py::baz", "d.py::qux", "CALLS"))
-        store.delete_edges_for_file("a.py")
-        assert len(store.edges_from("a.py::foo")) == 0
-        assert len(store.edges_from("c.py::baz")) == 1
 
-    def test_delete_edges_for_file_removes_incoming_edges(self, store):
-        store.upsert_edge(Edge("b.py::caller", "a.py::foo", "CALLS"))
-        store.delete_edges_for_file("a.py")
-        assert store.edges_to("a.py::foo") == []
+class TestReplaceEdges:
+    CALL = Edge("a.py::foo", "b.py::bar", "CALLS")
+    BACK = Edge("b.py::bar", "a.py::foo", "CALLS", weight=0.5)
+    OTHER = Edge("a.py::foo", "c.py::baz", "CALLS")
 
-    def test_delete_edges_for_file_is_exact_not_like_pattern(self, store):
-        # '_' is a LIKE wildcard and LIKE folds ASCII case — neither may leak.
-        store.upsert_edge(Edge("my_file.py::foo", "x.py::bar", "CALLS"))
-        store.upsert_edge(Edge("myXfile.py::foo", "x.py::bar", "CALLS"))
-        store.upsert_edge(Edge("My_File.py::foo", "x.py::bar", "CALLS"))
-        store.upsert_edge(Edge("my_file.py.bak::foo", "x.py::bar", "CALLS"))
-        store.delete_edges_for_file("my_file.py")
-        assert store.edges_from("my_file.py::foo") == []
-        assert len(store.edges_from("myXfile.py::foo")) == 1
-        assert len(store.edges_from("My_File.py::foo")) == 1
-        assert len(store.edges_from("my_file.py.bak::foo")) == 1
+    @staticmethod
+    def rows(store):
+        return store._conn.execute("SELECT rowid, source_qn, target_qn, type, weight FROM edges ORDER BY rowid").fetchall()
+
+    def test_of_files_keeps_edges_that_only_end_there(self, store):
+        store.upsert_edges([self.CALL, self.BACK])
+        assert store.replace_edges([self.OTHER], ["a.py"]) == 1
+        assert store.edges_from("a.py::foo") == [self.OTHER]
+        assert store.edges_from("b.py::bar") == [self.BACK]
+
+    def test_of_files_matches_the_exact_path(self, store):
+        # '_' is a LIKE wildcard and LIKE folds ASCII case, neither may leak.
+        others = [Edge(f"{path}::foo", "x.py::bar", "CALLS") for path in ("myXfile.py", "My_File.py", "my_file.py.bak", "my_file.pyx", "my_file.p")]
+        store.upsert_edges([Edge("my_file.py::", "x.py::bar", "CALLS"), Edge("my_file.py::foo", "x.py::bar", "CALLS"), *others])
+        assert store.replace_edges([], ["my_file.py"]) == 0
+        assert store.edges_from("my_file.py::") == store.edges_from("my_file.py::foo") == []
+        assert [store.edges_from(edge.source_qn) for edge in others] == [[edge] for edge in others]
+
+    def test_of_the_repo(self, store):
+        store.upsert_edges([self.CALL, self.BACK])
+        assert store.replace_edges([self.OTHER]) == 1
+        assert store.edges_from("a.py::foo") == [self.OTHER]
+        assert store.edges_from("b.py::bar") == []
+
+    @pytest.mark.parametrize("files", [None, ["a.py", "b.py"]])
+    def test_writes_only_differences(self, store, files):
+        store.upsert_edges([self.CALL, self.BACK])
+        before = self.rows(store)
+        assert store.replace_edges([self.BACK, self.CALL], files) == 0
+        assert self.rows(store) == before
+        assert store.replace_edges([self.BACK, self.CALL, self.OTHER], files) == 1
+        assert self.rows(store)[:2] == before
+
+    def test_type_and_weight_are_differences(self, store):
+        store.upsert_edges([self.CALL])
+        assert store.replace_edges([Edge("a.py::foo", "b.py::bar", "CALLS", weight=0.5)]) == 1
+        assert [edge.weight for edge in store.edges_from("a.py::foo")] == [0.5]
+        assert store.replace_edges([Edge("a.py::foo", "b.py::bar", "TESTS", weight=0.5)]) == 1
+        assert [edge.type for edge in store.edges_from("a.py::foo")] == ["TESTS"]
+        assert store.replace_edges([Edge("a.py::foo", "b.py::bar", "TESTS", weight=0.5), self.CALL]) == 1
+        assert {edge.type for edge in store.edges_from("a.py::foo")} == {"CALLS", "TESTS"}
+
+    def test_last_duplicate_wins(self, store):
+        assert store.replace_edges([Edge("a.py::foo", "b.py::bar", "CALLS", weight=0.5), self.CALL]) == 1
+        assert store.edges_from("a.py::foo") == [self.CALL]
+
+    def test_follows_the_transaction(self, store):
+        store.upsert_edges([self.CALL])
+        store.begin()
+        store.replace_edges([self.OTHER])
+        store.rollback()
+        assert store.edges_from("a.py::foo") == [self.CALL]
+        store.replace_edges([self.OTHER])
+        store.rollback()
+        assert store.edges_from("a.py::foo") == [self.OTHER]
 
 
 class TestTransactions:
@@ -144,6 +185,108 @@ class TestTransactions:
         assert len(store.edges_from("kept.py::a")) == 1
         assert store.edges_from("dropped.py::a") == []
         assert store._in_transaction is False
+
+
+    def test_begin_waits_for_another_writer_and_sees_its_result(self, store):
+        other = GraphStore(str(store._root))
+        other.open()
+        other._conn.execute("PRAGMA busy_timeout=0")
+        seen = []
+
+        def write():
+            other.begin()
+            seen.extend(entry["file_path"] for entry in other.all_files())
+            other.commit()
+
+        store.begin()
+        store.upsert_file("a.py", "sha", "py", False)
+        writer = threading.Thread(target=write)
+        writer.start()
+        writer.join(0.3)
+        assert writer.is_alive()
+        store.commit()
+        writer.join(10)
+        other.close()
+        assert seen == ["a.py"]
+
+    def test_store_can_be_closed_while_it_waits(self, store):
+        other = GraphStore(str(store._root))
+        other.open()
+        other._conn.execute("PRAGMA busy_timeout=0")
+        ended = threading.Event()
+
+        def wait():
+            try:
+                other.begin()
+            except Exception:
+                ended.set()
+
+        store.begin()
+        threading.Thread(target=wait, daemon=True).start()
+        time.sleep(0.2)
+        closing = threading.Thread(target=other.close, daemon=True)
+        closing.start()
+        closing.join(5)
+        assert not closing.is_alive() and ended.wait(5)
+        store.rollback()
+
+    def test_begin_gives_up_after_the_maximum_wait(self, store, monkeypatch):
+        other = GraphStore(str(store._root))
+        other.open()
+        other._conn.execute("PRAGMA busy_timeout=0")
+        monkeypatch.setattr(other, "_MAX_WAIT", 0)
+        store.begin()
+        with pytest.raises(sqlite3.OperationalError):
+            other.begin()
+        store.rollback()
+        other.close()
+
+
+def test_only_locks_are_waited_for():
+    calls = []
+
+    def fail():
+        calls.append(1)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with pytest.raises(sqlite3.OperationalError):
+        _when_unlocked(fail, 5)
+    assert len(calls) == 1
+
+
+def test_open_waits_while_another_server_creates_the_file(tmp_path):
+    (tmp_path / ".codetree").mkdir()
+    other = sqlite3.connect(tmp_path / ".codetree" / "graph.db", isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.3, other.execute, ["COMMIT"])
+    release.start()
+    store = GraphStore(str(tmp_path))
+    try:
+        store.open()
+        assert store.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    finally:
+        release.join()
+        store.close()
+        other.close()
+
+
+class TestIndexes:
+    @pytest.mark.parametrize("column", ["source_qn", "target_qn"])
+    def test_edges_of_a_symbol_are_found_without_reading_the_others(self, store, column):
+        plan = store.execute(f"EXPLAIN QUERY PLAN SELECT * FROM edges WHERE {column}=? AND type=?", ("a.py::f", "CALLS")).fetchone()[3]
+        assert f"({column}=? AND type=?)" in plan
+
+    def test_existing_graph_gets_the_indexes(self, store):
+        store.upsert_edge(Edge("a.py::f", "b.py::g", "CALLS"))
+        for column in ("source", "target"):
+            store.execute(f"DROP INDEX idx_edges_{column}_type")
+            store.execute(f"CREATE INDEX idx_edges_{column} ON edges({column}_qn)")
+        store.close()
+        store.open()
+        names = {row[0] for row in store.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        assert {"idx_edges_source_type", "idx_edges_target_type"} <= names
+        assert not {"idx_edges_source", "idx_edges_target"} & names
+        assert len(store.edges_to("b.py::g", "CALLS")) == 1
 
 
 class TestFileCRUD:
@@ -201,6 +344,7 @@ def test_schema_version_mismatch_clears_data(tmp_path):
         qualified_name="a.py::fn", name="fn", kind="function",
         file_path="a.py", start_line=1, end_line=None, parent_qn=None,
         doc="", params="", is_test=False, is_entry_point=False))
+    store.upsert_raw_links([("a.py", "digest", "{}")])
     store.commit()
     # simulate an old database
     store._conn.execute("UPDATE meta SET value='0' WHERE key='schema_version'")
@@ -210,6 +354,7 @@ def test_schema_version_mismatch_clears_data(tmp_path):
     store2 = GraphStore(str(tmp_path))
     store2.open()
     assert store2.stats()["symbols"] == 0
+    assert store2.raw_links() == store2.interfaces() == {}
     cur = store2._conn.execute("SELECT value FROM meta WHERE key='schema_version'")
     assert cur.fetchone()[0] == SCHEMA_VERSION
     store2.close()

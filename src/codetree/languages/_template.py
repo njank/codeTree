@@ -188,6 +188,8 @@ class TemplateLangPlugin(LanguagePlugin):
 
     # ── Optional methods (defaults in base.py) ────────────────────────────────
     #
+    # name_key: override it if the language ignores case, e.g. return name.lower().
+    #
     # normalize_source_for_clones and get_ast_sexp have default implementations
     # in base.py — no override needed unless your language has special AST needs.
     # Both rely on _get_parser() / _get_language() being defined; add these if

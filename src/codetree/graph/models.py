@@ -29,3 +29,9 @@ def make_qualified_name(file_path: str, name: str, parent: str | None = None) ->
     if parent:
         return f"{file_path}::{parent}.{name}"
     return f"{file_path}::{name}"
+
+
+def item_qualified_name(file_path: str, entry, item: dict) -> str:
+    """Qualified name of a skeleton item of `entry` (FileEntry)."""
+    parent = item.get("parent")
+    return make_qualified_name(file_path, entry.spelling(item["name"]), entry.spelling(parent) if parent else None)

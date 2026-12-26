@@ -58,3 +58,9 @@ except ImportError:
 def get_plugin(path: Path) -> LanguagePlugin | None:
     """Return the plugin for this file's extension, or None if unsupported."""
     return PLUGINS.get(path.suffix)
+
+
+def is_same_name(path: str, name: str, other: str) -> bool:
+    """Compare two names by the rules of the language of the file that declares the symbol."""
+    plugin = get_plugin(Path(path))
+    return plugin.name_key(name) == plugin.name_key(other) if plugin else name == other

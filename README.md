@@ -159,7 +159,7 @@ Oracle PL/SQL support is optional and activates only when the `tree-sitter-plsql
 
 ## Oracle PL/SQL Setup
 
-PL/SQL support is backed by [njank/tree-sitter-plsql](https://github.com/njank/tree-sitter-plsql) and covers packages (spec + body), standalone procedures/functions, object types, triggers, cursors and package-level types. Identifier matching is case-insensitive.
+PL/SQL support is backed by [njank/tree-sitter-plsql](https://github.com/njank/tree-sitter-plsql) and covers packages (spec + body), standalone procedures/functions, object types, triggers, cursors and package-level types. Names are case-insensitive in all tools, with or without double quotes. Calls are linked by what the source says, not by the bare routine name: package prefix, scope and declared types, also those of list elements, attributes, record fields, return values and cursor columns.
 
 ### Installation
 
@@ -319,6 +319,16 @@ Single-file tools answer right away; repo-wide and graph tools wait up to 20 s
 for the index (set `CODETREE_WAIT_TIMEOUT` to change it), then report progress.
 `index_status()` never blocks.
 
+### Progress in the log
+
+While it starts, codetree writes a status line to stderr for every step and about every two seconds in between. Claude Desktop keeps stderr in the server's log (`mcp-server-<name>.log`), where a tool such as [Claude Tray](https://github.com/ezascanbe/claude-mcp-tray) can follow it:
+
+```
+[codetree] status {"state": "busy", "text": "Indexing files", "done": 1111, "total": 3606, "since": 1798273762, "copy": 24188, "client": "claude-ai"}
+```
+
+`state` is `busy`, `ok`, `warning` (the graph could not be built, all other tools work) or `error`. `copy` is the process id, because Claude Desktop runs two copies of a server that write to the same log.
+
 ## Architecture
 
 ```
@@ -338,7 +348,7 @@ codetree server (FastMCP)
 | Module | Responsibility |
 |--------|---------------|
 | `server.py` | FastMCP server — defines all 23 tools |
-| `index_state.py` | Index lifecycle: background indexing, readiness, progress for `index_status` |
+| `index_state.py` | Index lifecycle: background indexing, readiness, progress for `index_status` and the log |
 | `indexer.py` | File discovery, plugin dispatch, definition index |
 | `cache.py` | Skeleton cache with mtime invalidation |
 | `registry.py` | Maps file extensions to language plugins |

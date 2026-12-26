@@ -3,6 +3,7 @@ import subprocess
 import threading
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from functools import cached_property
 from pathlib import Path
 from typing import Callable
 
@@ -31,6 +32,17 @@ class FileEntry:
     language: str
     plugin: LanguagePlugin
     has_errors: bool = False
+
+    @cached_property
+    def _spellings(self) -> dict[str, str]:
+        spellings: dict[str, str] = {}
+        for item in self.skeleton:
+            spellings.setdefault(self.plugin.name_key(item["name"]), item["name"])
+        return spellings
+
+    def spelling(self, name: str) -> str:
+        """Return `name` as this file first writes it, so that a symbol has one name where case does not matter."""
+        return self._spellings.get(self.plugin.name_key(name), name)
 
 
 class Indexer:
@@ -126,7 +138,8 @@ class Indexer:
         try:
             result = subprocess.run(
                 ["git", "-C", str(self.root), "ls-files", "-z", *args],
-                capture_output=True, timeout=30,
+                # On Windows a child that inherits our stdin hangs until the next message arrives there.
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -230,7 +243,7 @@ class Indexer:
         self._name_to_qualified = {}
         for rel_path, entry in self._index.items():
             for item in entry.skeleton:
-                key = f"{rel_path}::{item['name']}"
+                key = f"{rel_path}::{entry.spelling(item['name'])}"
                 if key not in self._definitions:
                     self._definitions[key] = []
                 self._definitions[key].append((rel_path, item["line"]))
@@ -343,6 +356,7 @@ class Indexer:
         return entry.plugin.extract_symbol_source(entry.source, symbol_name)
 
     def find_references(self, symbol_name: str) -> list[dict]:
+        symbol_name = symbol_name.strip('"')
         results = []
         for rel_path, entry in self._index.items():
             for u in entry.plugin.extract_symbol_usages(entry.source, symbol_name):
@@ -352,10 +366,7 @@ class Indexer:
     def get_call_graph(self, rel_path: str, function_name: str) -> dict:
         entry = self.get_entry(rel_path)
         calls = entry.plugin.extract_calls_in_function(entry.source, function_name) if entry else []
-        callers = []
-        for rp, e in self._index.items():
-            for u in e.plugin.extract_symbol_usages(e.source, function_name):
-                callers.append({"file": rp, "line": u["line"]})
+        callers = [{"file": ref["file"], "line": ref["line"]} for ref in self.find_references(function_name)]
         return {"calls": calls, "callers": callers}
 
     def _ensure_call_graph(self):
@@ -374,17 +385,33 @@ class Indexer:
             self._reverse_graph = reverse_graph
             self._call_graph_built = True
 
+    def call_resolvers(self) -> dict:
+        """Call resolvers of the plugins that have one, by plugin."""
+        files: dict[LanguagePlugin, dict[str, FileEntry]] = {}
+        for rel_path, entry in self._index.items():
+            files.setdefault(entry.plugin, {})[rel_path] = entry
+        resolvers = {plugin: plugin.call_resolver(entries) for plugin, entries in files.items()}
+        return {plugin: resolver for plugin, resolver in resolvers.items() if resolver is not None}
+
     def _compute_call_graph(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
         call_graph: dict[str, set[str]] = {}
         reverse_graph: dict[str, set[str]] = {}
+        resolvers = self.call_resolvers()
         for rel_path, entry in self._index.items():
             for item in entry.skeleton:
                 if item["type"] in ("function", "method"):
-                    caller_key = f"{rel_path}::{item['name']}"
-                    callees = entry.plugin.extract_calls_in_function(
-                        entry.source, item["name"]
-                    )
+                    caller_key = f"{rel_path}::{entry.spelling(item['name'])}"
+                    resolver = resolvers.get(entry.plugin)
                     callee_keys = set()
+                    callees = []
+                    if resolver is not None:
+                        callee_keys.update(
+                            f"{path}::{name}" for path, _, name, _ in resolver.resolve(rel_path, entry.plugin.raw_calls(entry.source, item))
+                        )
+                    else:
+                        callees = entry.plugin.extract_calls_in_function(
+                            entry.source, item["name"]
+                        )
                     for callee_name in callees:
                         # O(1) lookup via secondary index (DATA-03 fix)
                         qualified_keys = self._name_to_qualified.get(callee_name, [])
@@ -454,7 +481,8 @@ class Indexer:
         """
         self._ensure_call_graph()
 
-        target_key = f"{_norm_rel(file_path)}::{symbol_name}"
+        entry = self.get_entry(file_path)
+        target_key = f"{_norm_rel(file_path)}::{entry.spelling(symbol_name) if entry else symbol_name}"
 
         def _bfs(graph: dict[str, set[str]], start: str) -> list[dict]:
             """BFS through graph, returning nodes with depth."""
@@ -522,6 +550,7 @@ class Indexer:
         Returns list of {"file", "name", "type", "line", "parent", "doc"}.
         """
         results = []
+        query = query and query.strip('"')
         for rel_path, entry in self._index.items():
             if language and entry.language != language:
                 continue
@@ -675,6 +704,7 @@ class Indexer:
             return []
 
         source_stem = Path(file_path).stem  # e.g., "calculator" from "calculator.py"
+        symbol_name = symbol_name.strip('"')
         name_lower = symbol_name.lower()
 
         candidates: dict[tuple[str, str], dict] = {}  # (file, name) → best match
